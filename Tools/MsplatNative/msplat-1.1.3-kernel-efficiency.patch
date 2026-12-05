@@ -1,0 +1,1273 @@
+diff --git a/cli/msplat.cpp b/cli/msplat.cpp
+index db78f2c..b1c4ee1 100644
+--- a/cli/msplat.cpp
++++ b/cli/msplat.cpp
+@@ -3913,13 +3913,13 @@ int main(int argc, char *argv[]) {
+         constexpr std::uint64_t kMinimumPopulationCeiling = 500000;
+         if (memoryBudgetBytes > 0) {
+             // Part of the budget is spent before a single gaussian exists. The raster
+-            // keeps six full-resolution image buffers (31 floats per pixel: colour,
++            // keeps six full-resolution image buffers (32 four-byte values per pixel: colour,
+             // transmittance, final index, loss intermediates, the SSIM row buffer and
+             // the rendered-image gradient) plus one tile-local intersection arena of
+             // MAX_TILE_ELEMS 64-bit keys per 16x16 tile. Both scale with resolution and
+             // not at all with population, so charging them to the per-gaussian estimate
+             // overstated the headroom - at 2304x1296 by roughly 560 MB.
+-            constexpr std::uint64_t kBytesPerPixel = 31 * sizeof(float);
++            constexpr std::uint64_t kBytesPerPixel = 32 * sizeof(float);
+             constexpr std::uint64_t kTileSide = 16;
+             // Queried rather than duplicated: a literal here would drift silently the
+             // first time MAX_TILE_ELEMS changes in the kernels.
+diff --git a/core/include/input_data.hpp b/core/include/input_data.hpp
+index 27efdcd..9ed196b 100644
+--- a/core/include/input_data.hpp
++++ b/core/include/input_data.hpp
+@@ -32,7 +32,7 @@ struct Camera {
+     float cachedFovX = 0, cachedFovY = 0;
+ 
+     void loadImage(float downscaleFactor);
+-    Image getImage(int downscaleFactor);
++    const Image& getImage(int downscaleFactor);
+     MTensor& getGPUImage(int downscaleFactor);
+     bool hasDistortion() const { return k1 != 0 || k2 != 0 || k3 != 0 || p1 != 0 || p2 != 0; }
+ };
+diff --git a/core/include/metal_tensor.hpp b/core/include/metal_tensor.hpp
+index 17ac850..14af95d 100644
+--- a/core/include/metal_tensor.hpp
++++ b/core/include/metal_tensor.hpp
+@@ -86,6 +86,26 @@ public:
+             ? (__bridge id<MTLBuffer>)_gpu_storage->buffer
+             : nil;
+     }
++
++    MTensor view(std::vector<int64_t> shape) const {
++        if (!_gpu_storage) throw std::invalid_argument("MTensor::view requires GPU storage");
++        int64_t elements = 1;
++        for (int64_t extent : shape) {
++            if (extent < 0 || (extent != 0 && elements > std::numeric_limits<int64_t>::max() / extent)) {
++                throw std::length_error("MTensor view shape exceeds the native range");
++            }
++            elements *= extent;
++        }
++        if (static_cast<uint64_t>(elements) > buffer().length / dtypeSize(_dtype)) {
++            throw std::out_of_range("MTensor::view exceeds backing storage");
++        }
++        MTensor result;
++        result._gpu_storage = _gpu_storage;
++        result._shape = std::move(shape);
++        result._dtype = _dtype;
++        result._numel = elements;
++        return result;
++    }
+ #endif
+ 
+     // CPU allocation (no Metal buffer)
+diff --git a/core/include/model.hpp b/core/include/model.hpp
+index fa8e7e3..16a9a77 100644
+--- a/core/include/model.hpp
++++ b/core/include/model.hpp
+@@ -61,7 +61,7 @@ struct Model{
+   int num_active = 0, buf_capacity = 0;
+   void refreshViews();
+   void ensureCapacity(int needed);
+-  void ensureDensificationCompactScratch(int pointCount);
++  void ensureDensificationCompactScratch(int pointCount, bool cullOnly = false);
+ 
+   MTensor densify_split_flag, densify_dup_flag;
+   MTensor densify_split_prefix, densify_dup_prefix;
+diff --git a/core/metal/msplat_metal.metal b/core/metal/msplat_metal.metal
+index 36d3b76..ed452c8 100644
+--- a/core/metal/msplat_metal.metal
++++ b/core/metal/msplat_metal.metal
+@@ -1277,13 +1277,11 @@ kernel void get_tile_bin_edges_kernel(
+         return;
+     // save the indices where the tile_id changes
+     int32_t cur_tile_idx = (int32_t)(isect_ids_sorted[idx] >> 32);
+-    if (idx == 0 || idx == num_intersects - 1) {
+-        if (idx == 0)
+-            write_packed_int2x(tile_bins, cur_tile_idx, 0);
+-        if (idx == num_intersects - 1)
+-            write_packed_int2y(tile_bins, cur_tile_idx, num_intersects);
+-        return;
+-    }
++    if (idx == 0)
++        write_packed_int2x(tile_bins, cur_tile_idx, 0);
++    if (idx == num_intersects - 1)
++        write_packed_int2y(tile_bins, cur_tile_idx, num_intersects);
++    if (idx == 0) return;
+     int32_t prev_tile_idx = (int32_t)(isect_ids_sorted[idx - 1] >> 32);
+     if (prev_tile_idx != cur_tile_idx) {
+         write_packed_int2y(tile_bins, prev_tile_idx, idx);
+@@ -1333,194 +1331,207 @@ kernel void rasterize_backward_kernel(
+     device atomic_float* v_conic, // float3
+     device atomic_float* v_rgb, // float3
+     device atomic_float* v_opacity,
+-    uint3 gp [[thread_position_in_grid]],
+     uint3 blockIdx [[threadgroup_position_in_grid]],
+     uint tr [[thread_index_in_threadgroup]],
+     uint warp_size [[threads_per_simdgroup]],
+     uint wr [[thread_index_in_simdgroup]]
+ ) {
+-    uint i = gp.y;
+-    uint j = gp.x;
+-    // Map pixel coords back to parent 16x16 tile for tile_bins lookup
+-    int32_t tile_id = ((int)i / BLOCK_Y) * tile_bounds.x + ((int)j / BLOCK_X);
+-
+-    const float px = (float)j;
+-    const float py = (float)i;
+-    // clamp this value to the last pixel
+-    const int32_t pix_id = min((int32_t)(i * img_size.x + j), (int32_t)(img_size.x * img_size.y - 1));
+-
+-    // keep not rasterizing threads around for reading data
+-    const bool inside = (i < img_size.y && j < img_size.x);
+-
+-    // this is the T AFTER the last gaussian in this pixel
+-    float T_final = final_Ts[pix_id];
+-    float T = T_final;
+-    // the contribution from gaussians behind the current one
+-    float3 buffer = {0.f, 0.f, 0.f};
+-    // index of last gaussian to contribute to this pixel
+-    const int bin_final = inside? final_index[pix_id] : 0;
+-
+-    // have all threads in tile process the same gaussians in batches
+-    // first collect gaussians between range.x and range.y in batches
+-    // which gaussians to look through in this tile
++    // One SIMD group owns the 8x8 subtile; each lane follows two independent rays.
++    const uint j = blockIdx.x * RAST_BLOCK_X + tr % RAST_BLOCK_X;
++    const uint i0 = blockIdx.y * RAST_BLOCK_Y + tr / RAST_BLOCK_X;
++    const uint i1 = i0 + RAST_BLOCK_Y / 2;
++    const int32_t tile_id = (int(i0) / BLOCK_Y) * tile_bounds.x + int(j) / BLOCK_X;
++    const float px0 = float(j), px1 = float(j);
++    const float py0 = float(i0), py1 = float(i1);
++    const bool inside0 = i0 < img_size.y && j < img_size.x;
++    const bool inside1 = i1 < img_size.y && j < img_size.x;
++    const int32_t last_pixel = int32_t(img_size.x * img_size.y - 1);
++    const int32_t pix0 = min(int32_t(i0 * img_size.x + j), last_pixel);
++    const int32_t pix1 = min(int32_t(i1 * img_size.x + j), last_pixel);
++    const float T_final0 = final_Ts[pix0], T_final1 = final_Ts[pix1];
++    float T0 = T_final0, T1 = T_final1;
++    float buffer_vout0 = 0.f, buffer_vout1 = 0.f;
++    const int bin_final0 = inside0 ? final_index[pix0] : 0;
++    const int bin_final1 = inside1 ? final_index[pix1] : 0;
+     const int2 range = read_packed_int2(tile_bins, tile_id);
+     const int num_batches = (range.y - range.x + RAST_BLOCK_SIZE - 1) / RAST_BLOCK_SIZE;
+-
+     threadgroup int32_t id_batch[RAST_BLOCK_SIZE];
+     threadgroup float3 xy_opacity_batch[RAST_BLOCK_SIZE];
+     threadgroup float3 conic_batch[RAST_BLOCK_SIZE];
+     threadgroup float3 rgbs_batch[RAST_BLOCK_SIZE];
+-
+-    // df/d_out for this pixel
+-    const float3 v_out = read_packed_float3(v_output, pix_id);
+-    // Hoist loop-invariant background load and T_final * bg product
++    const float3 v_out0 = read_packed_float3(v_output, pix0);
++    const float3 v_out1 = read_packed_float3(v_output, pix1);
+     const float3 bg = {background[0], background[1], background[2]};
+-    const float3 T_final_bg = T_final * bg;
+-
+-    // collect and process batches of gaussians
+-    // each thread loads one gaussian at a time before rasterizing
+-    const int warp_bin_final = warp_reduce_all_max(bin_final, warp_size);
+-
+-    // Subtile-level early exit: compute max bin_final across all warps,
+-    // skip leading batches where all gaussians are beyond any pixel's bin_final.
+-    const uint warp_id = tr / warp_size;
+-    constexpr uint NUM_WARPS = RAST_BLOCK_SIZE / 32;
+-    threadgroup int warp_max_finals[NUM_WARPS];
+-    if (wr == 0) warp_max_finals[warp_id] = warp_bin_final;
+-    threadgroup_barrier(mem_flags::mem_threadgroup);
+-    int tile_max_bin_final = warp_max_finals[0];
+-    for (uint w = 1; w < NUM_WARPS; w++)
+-        tile_max_bin_final = max(tile_max_bin_final, warp_max_finals[w]);
+-    int dead_count = max(0, (int)(range.y - 1) - tile_max_bin_final);
+-    int first_batch = dead_count / RAST_BLOCK_SIZE;
++    const float T_final_bg_vout0 = dot(T_final0 * bg, v_out0);
++    const float T_final_bg_vout1 = dot(T_final1 * bg, v_out1);
++    const int warp_bin_final = warp_reduce_all_max(max(bin_final0, bin_final1), warp_size);
++    const int dead_count = max(0, int(range.y - 1) - warp_bin_final);
++    const int first_batch = dead_count / RAST_BLOCK_SIZE;
+ 
+     for (int b = first_batch; b < num_batches; ++b) {
+-        // resync all threads before writing next batch of shared mem
+-        threadgroup_barrier(mem_flags::mem_threadgroup);
+-
+-        // each thread fetch 1 gaussian from back to front
+-        // 0 index will be furthest back in batch
+-        // index of gaussian to load
+-        // batch end is the index of the last gaussian in the batch
++        simdgroup_barrier(mem_flags::mem_threadgroup);
+         const int batch_end = range.y - 1 - RAST_BLOCK_SIZE * b;
+-        int batch_size = min(RAST_BLOCK_SIZE, batch_end + 1 - range.x);
+-        const int idx = batch_end - tr;
+-        if (idx >= range.x) {
+-            id_batch[tr] = gaussian_ids_sorted[idx];
+-            // Sequential reads from packed sorted-order buffers
+-            xy_opacity_batch[tr] = read_packed_float3(packed_xy_opac, idx);
+-            conic_batch[tr] = read_packed_float3(packed_conic, idx);
+-            rgbs_batch[tr] = read_packed_float3(packed_rgb, idx);
++        const int batch_size = min(RAST_BLOCK_SIZE, batch_end + 1 - range.x);
++        // Keep the existing 64-Gaussian batch with two cooperative loads per lane.
++        for (uint slot = tr; slot < RAST_BLOCK_SIZE; slot += 32) {
++            const int idx = batch_end - slot;
++            if (idx >= range.x) {
++                id_batch[slot] = gaussian_ids_sorted[idx];
++                xy_opacity_batch[slot] = read_packed_float3(packed_xy_opac, idx);
++                conic_batch[slot] = read_packed_float3(packed_conic, idx);
++                rgbs_batch[slot] = read_packed_float3(packed_rgb, idx);
++            }
+         }
+-        // wait for other threads to collect the gaussians in batch
+-        threadgroup_barrier(mem_flags::mem_threadgroup);
+-
+-        // process gaussians in the current batch for this pixel
+-        // 0 index is the furthest back gaussian in the batch
+-        for (int t = max(0,batch_end - warp_bin_final); t < batch_size; ++t) {
+-            // Broadcast batch data from lane 0 → all lanes in SIMD group.
+-            // All threads read the same index t, so one threadgroup read +
+-            // simd_broadcast replaces 32 redundant threadgroup reads.
+-            float3 b_conic = float3(0.0f), b_xy_opac = float3(0.0f), b_rgb = float3(0.0f);
+-            int32_t b_id = 0;
+-            if (wr == 0) {
+-                b_conic = conic_batch[t];
+-                b_xy_opac = xy_opacity_batch[t];
+-                b_rgb = rgbs_batch[t];
+-                b_id = id_batch[t];
++        simdgroup_barrier(mem_flags::mem_threadgroup);
++        for (int t = max(0, batch_end - warp_bin_final); t < batch_size; ++t) {
++            const float3 b_conic = conic_batch[t];
++            const float3 b_xy_opac = xy_opacity_batch[t];
++            int valid0 = inside0;
++            if (batch_end - t > bin_final0) {
++                valid0 = 0;
+             }
+-            b_conic = simd_broadcast(b_conic, 0);
+-            b_xy_opac = simd_broadcast(b_xy_opac, 0);
+-            b_rgb = simd_broadcast(b_rgb, 0);
+-            b_id = simd_broadcast(b_id, 0);
+-
+-            int valid = inside;
+-            if (batch_end - t > bin_final) {
+-                valid = 0;
++            float alpha0;
++            float opac0;
++            float2 delta0;
++            float vis0;
++            if(valid0){
++                opac0 = b_xy_opac.z;
++                delta0 = {b_xy_opac.x - px0, b_xy_opac.y - py0};
++                float sigma = fma(0.5f,
++                    fma(b_conic.x, delta0.x * delta0.x, b_conic.z * delta0.y * delta0.y),
++                    b_conic.y * delta0.x * delta0.y);
++                if (sigma < 0.f || sigma >= 5.55f) {
++                    valid0 = 0;
++                } else {
++                    vis0 = exp(-sigma);
++                    alpha0 = min(0.999f, opac0 * vis0);
++                    if (alpha0 < 1.f / 255.f) {
++                        valid0 = 0;
++                    }
++                }
+             }
+-            float alpha;
+-            float opac;
+-            float2 delta;
+-            float vis;
+-            if(valid){
+-                opac = b_xy_opac.z;
+-                delta = {b_xy_opac.x - px, b_xy_opac.y - py};
++            int valid1 = inside1;
++            if (batch_end - t > bin_final1) {
++                valid1 = 0;
++            }
++            float alpha1;
++            float opac1;
++            float2 delta1;
++            float vis1;
++            if(valid1){
++                opac1 = b_xy_opac.z;
++                delta1 = {b_xy_opac.x - px1, b_xy_opac.y - py1};
+                 float sigma = fma(0.5f,
+-                    fma(b_conic.x, delta.x * delta.x, b_conic.z * delta.y * delta.y),
+-                    b_conic.y * delta.x * delta.y);
++                    fma(b_conic.x, delta1.x * delta1.x, b_conic.z * delta1.y * delta1.y),
++                    b_conic.y * delta1.x * delta1.y);
+                 if (sigma < 0.f || sigma >= 5.55f) {
+-                    valid = 0;
++                    valid1 = 0;
+                 } else {
+-                    vis = exp(-sigma);
+-                    alpha = min(0.999f, opac * vis);
+-                    if (alpha < 1.f / 255.f) {
+-                        valid = 0;
++                    vis1 = exp(-sigma);
++                    alpha1 = min(0.999f, opac1 * vis1);
++                    if (alpha1 < 1.f / 255.f) {
++                        valid1 = 0;
+                     }
+                 }
+             }
+-            // if all threads are inactive in this warp, skip this loop
+-            if (!warp_reduce_all_or(valid, warp_size)) {
+-                continue;
++            if (!warp_reduce_all_or(valid0 || valid1, warp_size)) continue;
++            const float3 b_rgb = rgbs_batch[t];
++            float3 v_rgb_local0 = {0.f, 0.f, 0.f};
++            float3 v_conic_local0 = {0.f, 0.f, 0.f};
++            float2 v_xy_local0 = {0.f, 0.f};
++            float v_opacity_local0 = 0.f;
++            //initialize everything to 0, only set if the lane is valid0
++            if(valid0){
++                // compute the current T0 for this gaussian
++                float ra = 1.f / (1.f - alpha0);
++                T0 *= ra;
++                const float fac = alpha0 * T0;
++                v_rgb_local0 = fac * v_out0;
++
++                // b_rgb has raw SH output; clamp inline: max(raw + 0.5, 0)
++                const float3 rgb = max(b_rgb + 0.5f, 0.f);
++                // contribution from this pixel + background
++                const float rgb_vout = dot(rgb, v_out0);
++                const float v_alpha = fma(rgb_vout, T0, -ra * (buffer_vout0 + T_final_bg_vout0));
++                // update the running sum
++                buffer_vout0 = fma(rgb_vout, fac, buffer_vout0);
++
++                // Where the forward's min(0.999, opac0 * vis0) cap binds, alpha0 no longer
++                // depends on sigma or opacity, so those gradients are genuinely zero. The
++                // transmittance and the running sum are not: the gaussian still occluded
++                // everything behind it and still contributed its colour. Skipping the whole
++                // block left T0 un-restored, so every nearer gaussian along the ray inherited
++                // a transmittance short by a factor of (1 - alpha0) - up to 1000x - and its
++                // gradients with it.
++                if (alpha0 < 0.999f) {
++                    // v_sigma = d(loss)/d(sigma) = -alpha0 * v_alpha
++                    const float v_sigma = -alpha0 * v_alpha;
++                    v_conic_local0 = (0.5f * v_sigma) * float3(delta0.x * delta0.x,
++                                                               delta0.x * delta0.y,
++                                                               delta0.y * delta0.y);
++                    v_xy_local0 = v_sigma * float2(
++                        fma(b_conic.x, delta0.x, b_conic.y * delta0.y),
++                        fma(b_conic.y, delta0.x, b_conic.z * delta0.y));
++                    // Fused sigmoid derivative: dL/d(logit) = -v_sigma * (1 - opac0)
++                    v_opacity_local0 = -v_sigma * (1.f - opac0);
++                }
+             }
+ 
+-            float3 v_rgb_local = {0.f, 0.f, 0.f};
+-            float3 v_conic_local = {0.f, 0.f, 0.f};
+-            float2 v_xy_local = {0.f, 0.f};
+-            float v_opacity_local = 0.f;
+-            //initialize everything to 0, only set if the lane is valid
+-            if(valid){
+-                // compute the current T for this gaussian
+-                float ra = 1.f / (1.f - alpha);
+-                T *= ra;
+-                const float fac = alpha * T;
+-                v_rgb_local = fac * v_out;
++            float3 v_rgb_local1 = {0.f, 0.f, 0.f};
++            float3 v_conic_local1 = {0.f, 0.f, 0.f};
++            float2 v_xy_local1 = {0.f, 0.f};
++            float v_opacity_local1 = 0.f;
++            //initialize everything to 0, only set if the lane is valid1
++            if(valid1){
++                // compute the current T1 for this gaussian
++                float ra = 1.f / (1.f - alpha1);
++                T1 *= ra;
++                const float fac = alpha1 * T1;
++                v_rgb_local1 = fac * v_out1;
+ 
+                 // b_rgb has raw SH output; clamp inline: max(raw + 0.5, 0)
+                 const float3 rgb = max(b_rgb + 0.5f, 0.f);
+                 // contribution from this pixel + background
+-                const float v_alpha = dot(fma(rgb, T, fma(-buffer, ra, -ra * T_final_bg)), v_out);
++                const float rgb_vout = dot(rgb, v_out1);
++                const float v_alpha = fma(rgb_vout, T1, -ra * (buffer_vout1 + T_final_bg_vout1));
+                 // update the running sum
+-                buffer = fma(rgb, fac, buffer);
++                buffer_vout1 = fma(rgb_vout, fac, buffer_vout1);
+ 
+-                // Where the forward's min(0.999, opac * vis) cap binds, alpha no longer
++                // Where the forward's min(0.999, opac1 * vis1) cap binds, alpha1 no longer
+                 // depends on sigma or opacity, so those gradients are genuinely zero. The
+                 // transmittance and the running sum are not: the gaussian still occluded
+                 // everything behind it and still contributed its colour. Skipping the whole
+-                // block left T un-restored, so every nearer gaussian along the ray inherited
+-                // a transmittance short by a factor of (1 - alpha) - up to 1000x - and its
++                // block left T1 un-restored, so every nearer gaussian along the ray inherited
++                // a transmittance short by a factor of (1 - alpha1) - up to 1000x - and its
+                 // gradients with it.
+-                if (alpha < 0.999f) {
+-                    // v_sigma = d(loss)/d(sigma) = -alpha * v_alpha
+-                    const float v_sigma = -alpha * v_alpha;
+-                    v_conic_local = (0.5f * v_sigma) * float3(delta.x * delta.x,
+-                                                               delta.x * delta.y,
+-                                                               delta.y * delta.y);
+-                    v_xy_local = v_sigma * float2(
+-                        fma(b_conic.x, delta.x, b_conic.y * delta.y),
+-                        fma(b_conic.y, delta.x, b_conic.z * delta.y));
+-                    // Fused sigmoid derivative: dL/d(logit) = -v_sigma * (1 - opac)
+-                    v_opacity_local = -v_sigma * (1.f - opac);
++                if (alpha1 < 0.999f) {
++                    // v_sigma = d(loss)/d(sigma) = -alpha1 * v_alpha
++                    const float v_sigma = -alpha1 * v_alpha;
++                    v_conic_local1 = (0.5f * v_sigma) * float3(delta1.x * delta1.x,
++                                                               delta1.x * delta1.y,
++                                                               delta1.y * delta1.y);
++                    v_xy_local1 = v_sigma * float2(
++                        fma(b_conic.x, delta1.x, b_conic.y * delta1.y),
++                        fma(b_conic.y, delta1.x, b_conic.z * delta1.y));
++                    // Fused sigmoid derivative: dL/d(logit) = -v_sigma * (1 - opac1)
++                    v_opacity_local1 = -v_sigma * (1.f - opac1);
+                 }
+             }
+ 
+-            v_rgb_local = warpSum3(v_rgb_local, warp_size, wr);
+-            v_conic_local = warpSum3(v_conic_local, warp_size, wr);
+-            v_xy_local = warpSum2(v_xy_local, warp_size, wr);
+-            v_opacity_local = warpSum(v_opacity_local, warp_size, wr);
+-
++            const float3 v_rgb_local = warpSum3(v_rgb_local0 + v_rgb_local1, warp_size, wr);
++            const float3 v_conic_local = warpSum3(v_conic_local0 + v_conic_local1, warp_size, wr);
++            const float2 v_xy_local = warpSum2(v_xy_local0 + v_xy_local1, warp_size, wr);
++            const float v_opacity_local = warpSum(v_opacity_local0 + v_opacity_local1, warp_size, wr);
+             if (wr == 0) {
+-                // Fused clamp_min backward: zero gradient where raw_color + 0.5 < 0
++                const int b_id = id_batch[t];
+                 if (b_rgb.x + 0.5f >= 0.f) atomic_fetch_add_explicit(v_rgb + 3*b_id + 0, v_rgb_local.x, memory_order_relaxed);
+                 if (b_rgb.y + 0.5f >= 0.f) atomic_fetch_add_explicit(v_rgb + 3*b_id + 1, v_rgb_local.y, memory_order_relaxed);
+                 if (b_rgb.z + 0.5f >= 0.f) atomic_fetch_add_explicit(v_rgb + 3*b_id + 2, v_rgb_local.z, memory_order_relaxed);
+-
+                 atomic_fetch_add_explicit(v_conic + 3*b_id + 0, v_conic_local.x, memory_order_relaxed);
+                 atomic_fetch_add_explicit(v_conic + 3*b_id + 1, v_conic_local.y, memory_order_relaxed);
+                 atomic_fetch_add_explicit(v_conic + 3*b_id + 2, v_conic_local.z, memory_order_relaxed);
+-
+                 atomic_fetch_add_explicit(v_xy + 2*b_id + 0, v_xy_local.x, memory_order_relaxed);
+                 atomic_fetch_add_explicit(v_xy + 2*b_id + 1, v_xy_local.y, memory_order_relaxed);
+-
+                 atomic_fetch_add_explicit(v_opacity + b_id, v_opacity_local, memory_order_relaxed);
+             }
+         }
+@@ -1702,6 +1713,19 @@ inline void cov2d_to_conic_vjp(
+     v_cov2d[2] = v_Sigma[1][1];
+ }
+ 
++// The covariance's clamped x/y coordinates depend on z outside the FOV bounds.
++inline float3 ewa_clamp_vjp(float3 gradient, float3 clamped_view, float rz, bool2 clipped) {
++    if (clipped.x) {
++        gradient.z += clamped_view.x * rz * gradient.x;
++        gradient.x = 0.0f;
++    }
++    if (clipped.y) {
++        gradient.z += clamped_view.y * rz * gradient.y;
++        gradient.y = 0.0f;
++    }
++    return gradient;
++}
++
+ // output space: 2D covariance, input space: cov3d
+ void project_cov3d_ewa_vjp(
+     constant float* cov3d,
+@@ -1718,6 +1742,7 @@ void project_cov3d_ewa_vjp(
+     // Apply same fov clipping as forward
+     float lim_x = 1.3f * tan_fovx;
+     float lim_y = 1.3f * tan_fovy;
++    const bool2 clipped = abs(p_view.xy / p_view.z) > float2(lim_x, lim_y);
+     p_view.x = p_view.z * min(lim_x, max(-lim_x, p_view.x / p_view.z));
+     p_view.y = p_view.z * min(lim_y, max(-lim_y, p_view.y / p_view.z));
+ 
+@@ -1769,6 +1794,7 @@ void project_cov3d_ewa_vjp(
+         -fx_rz2 * v_J[0][0] + 2.f * fx * p_view.x * rz3 * v_J[2][0] -
+             fy_rz2 * v_J[1][1] + 2.f * fy * p_view.y * rz3 * v_J[2][1]
+     );
++    v_t = ewa_clamp_vjp(v_t, p_view, rz, clipped);
+     v_mean3d[0] += (float)dot(v_t, W[0]);
+     v_mean3d[1] += (float)dot(v_t, W[1]);
+     v_mean3d[2] += (float)dot(v_t, W[2]);
+@@ -1789,6 +1815,7 @@ void project_cov3d_ewa_vjp(
+ ) {
+     float lim_x = 1.3f * tan_fovx;
+     float lim_y = 1.3f * tan_fovy;
++    const bool2 clipped = abs(p_view.xy / p_view.z) > float2(lim_x, lim_y);
+     p_view.x = p_view.z * min(lim_x, max(-lim_x, p_view.x / p_view.z));
+     p_view.y = p_view.z * min(lim_y, max(-lim_y, p_view.y / p_view.z));
+ 
+@@ -1840,6 +1867,7 @@ void project_cov3d_ewa_vjp(
+         -fx_rz2 * v_J[0][0] + 2.f * fx * p_view.x * rz3 * v_J[2][0] -
+             fy_rz2 * v_J[1][1] + 2.f * fy * p_view.y * rz3 * v_J[2][1]
+     );
++    v_t = ewa_clamp_vjp(v_t, p_view, rz, clipped);
+     v_mean3d[0] += (float)dot(v_t, W[0]);
+     v_mean3d[1] += (float)dot(v_t, W[1]);
+     v_mean3d[2] += (float)dot(v_t, W[2]);
+@@ -1976,7 +2004,9 @@ void scale_rot_to_cov3d_vjp(
+     v_scale[2] = (float)dot(R[2], v_M[2]);
+ 
+     float3x3 v_R = v_M * S;
+-    float4 out_v_quat = quat_to_rotmat_vjp(quat, v_R);
++    // A sphere has no rotation derivative; avoid cancellation noise entering Adam.
++    float4 out_v_quat = scale.x == scale.y && scale.y == scale.z && isfinite(scale.x)
++        ? float4(0.f) : quat_to_rotmat_vjp(quat, v_R);
+     v_quat[0] = out_v_quat.x;
+     v_quat[1] = out_v_quat.y;
+     v_quat[2] = out_v_quat.z;
+@@ -2012,7 +2042,9 @@ void scale_rot_to_cov3d_vjp(
+     v_scale[2] = (float)dot(R[2], v_M[2]);
+ 
+     float3x3 v_R = v_M * S;
+-    float4 out_v_quat = quat_to_rotmat_vjp(quat, v_R);
++    // A sphere has no rotation derivative; avoid cancellation noise entering Adam.
++    float4 out_v_quat = scale.x == scale.y && scale.y == scale.z && isfinite(scale.x)
++        ? float4(0.f) : quat_to_rotmat_vjp(quat, v_R);
+     v_quat[0] = out_v_quat.x;
+     v_quat[1] = out_v_quat.y;
+     v_quat[2] = out_v_quat.z;
+@@ -2344,6 +2376,7 @@ inline void project_cov3d_ewa_vjp_registers(
+ ) {
+     float lim_x = 1.3f * tan_fovx;
+     float lim_y = 1.3f * tan_fovy;
++    const bool2 clipped = abs(p_view.xy / p_view.z) > float2(lim_x, lim_y);
+     p_view.x = p_view.z * min(lim_x, max(-lim_x, p_view.x / p_view.z));
+     p_view.y = p_view.z * min(lim_y, max(-lim_y, p_view.y / p_view.z));
+ 
+@@ -2389,6 +2422,7 @@ inline void project_cov3d_ewa_vjp_registers(
+         -fx_rz2 * v_J[0][0] + 2.f * fx * p_view.x * rz3 * v_J[2][0] -
+             fy_rz2 * v_J[1][1] + 2.f * fy * p_view.y * rz3 * v_J[2][1]
+     );
++    v_t = ewa_clamp_vjp(v_t, p_view, rz, clipped);
+     v_mean3d[0] += (float)dot(v_t, W[0]);
+     v_mean3d[1] += (float)dot(v_t, W[1]);
+     v_mean3d[2] += (float)dot(v_t, W[2]);
+@@ -2414,7 +2448,9 @@ inline void scale_rot_to_cov3d_vjp_registers(
+     v_scale[0] = (float)dot(R[0], v_M[0]);
+     v_scale[1] = (float)dot(R[1], v_M[1]);
+     v_scale[2] = (float)dot(R[2], v_M[2]);
+-    float4 gradient = quat_to_rotmat_vjp(quaternion, v_M * S);
++    // A sphere has no rotation derivative; avoid cancellation noise entering Adam.
++    float4 gradient = scale.x == scale.y && scale.y == scale.z && isfinite(scale.x)
++        ? float4(0.f) : quat_to_rotmat_vjp(quaternion, v_M * S);
+     v_quaternion[0] = gradient.x;
+     v_quaternion[1] = gradient.y;
+     v_quaternion[2] = gradient.z;
+@@ -2562,9 +2598,11 @@ kernel void sh_adam_backward_kernel(
+     device float* rest_exp_avg_sq,
+     constant SHAdamParams& adam_hp,
+     device atomic_uint* fatal_flag,
+-    uint idx [[thread_position_in_grid]]
++    uint channel_idx [[thread_position_in_grid]]
+ ) {
+     if (raster_execution_blocked(fatal_flag)) return;
++    const uint idx = channel_idx / 3;
++    const uint c = channel_idx % 3;
+     if (idx >= (uint)num_points || radii[idx] <= 0) return;
+ 
+     float3 p_world = read_packed_float3(means3d, idx);
+@@ -2574,16 +2612,14 @@ kernel void sh_adam_backward_kernel(
+     uint dc_idx = num_channels * idx;
+     uint rest_idx = (num_bases - 1) * num_channels * idx;
+     uint idx_col = num_channels * idx;
+-    float vc[3] = { v_colors[idx_col], v_colors[idx_col + 1], v_colors[idx_col + 2] };
++    float vc = v_colors[idx_col + c];
+ 
+-    for (int c = 0; c < 3; c++) {
+-        float g = SH_C0 * vc[c];
+-        adam_update_element(
+-            features_dc[dc_idx + c], dc_exp_avg[dc_idx + c], dc_exp_avg_sq[dc_idx + c],
+-            g, adam_hp.dc_step_size, adam_hp.beta1, adam_hp.beta2,
+-            adam_hp.dc_bc2_sqrt, adam_hp.eps
+-        );
+-    }
++    float g = SH_C0 * vc;
++    adam_update_element(
++        features_dc[dc_idx + c], dc_exp_avg[dc_idx + c], dc_exp_avg_sq[dc_idx + c],
++        g, adam_hp.dc_step_size, adam_hp.beta1, adam_hp.beta2,
++        adam_hp.dc_bc2_sqrt, adam_hp.eps
++    );
+ 
+     if (degrees_to_use < 1) return;
+ 
+@@ -2591,14 +2627,12 @@ kernel void sh_adam_backward_kernel(
+     float xx = x*x, xy = x*y, xz = x*z, yy = y*y, yz = y*z, zz = z*z;
+     float sh1[3] = { -SH_C1 * y, SH_C1 * z, -SH_C1 * x };
+     for (int b = 0; b < 3; b++) {
+-        for (int c = 0; c < 3; c++) {
+-            uint i = rest_idx + b * 3 + c;
+-            adam_update_element(
+-                features_rest[i], rest_exp_avg[i], rest_exp_avg_sq[i], sh1[b] * vc[c],
+-                adam_hp.rest_step_size, adam_hp.beta1, adam_hp.beta2,
+-                adam_hp.rest_bc2_sqrt, adam_hp.eps
+-            );
+-        }
++        uint i = rest_idx + b * 3 + c;
++        adam_update_element(
++            features_rest[i], rest_exp_avg[i], rest_exp_avg_sq[i], sh1[b] * vc,
++            adam_hp.rest_step_size, adam_hp.beta1, adam_hp.beta2,
++            adam_hp.rest_bc2_sqrt, adam_hp.eps
++        );
+     }
+ 
+     if (degrees_to_use < 2) return;
+@@ -2611,14 +2645,12 @@ kernel void sh_adam_backward_kernel(
+         SH_C2[4] * (xx - yy)
+     };
+     for (int b = 0; b < 5; b++) {
+-        for (int c = 0; c < 3; c++) {
+-            uint i = rest_idx + (3 + b) * 3 + c;
+-            adam_update_element(
+-                features_rest[i], rest_exp_avg[i], rest_exp_avg_sq[i], sh2[b] * vc[c],
+-                adam_hp.rest_step_size, adam_hp.beta1, adam_hp.beta2,
+-                adam_hp.rest_bc2_sqrt, adam_hp.eps
+-            );
+-        }
++        uint i = rest_idx + (3 + b) * 3 + c;
++        adam_update_element(
++            features_rest[i], rest_exp_avg[i], rest_exp_avg_sq[i], sh2[b] * vc,
++            adam_hp.rest_step_size, adam_hp.beta1, adam_hp.beta2,
++            adam_hp.rest_bc2_sqrt, adam_hp.eps
++        );
+     }
+ 
+     if (degrees_to_use < 3) return;
+@@ -2633,14 +2665,12 @@ kernel void sh_adam_backward_kernel(
+         SH_C3[6] * x * (xx - 3.f * yy)
+     };
+     for (int b = 0; b < 7; b++) {
+-        for (int c = 0; c < 3; c++) {
+-            uint i = rest_idx + (8 + b) * 3 + c;
+-            adam_update_element(
+-                features_rest[i], rest_exp_avg[i], rest_exp_avg_sq[i], sh3[b] * vc[c],
+-                adam_hp.rest_step_size, adam_hp.beta1, adam_hp.beta2,
+-                adam_hp.rest_bc2_sqrt, adam_hp.eps
+-            );
+-        }
++        uint i = rest_idx + (8 + b) * 3 + c;
++        adam_update_element(
++            features_rest[i], rest_exp_avg[i], rest_exp_avg_sq[i], sh3[b] * vc,
++            adam_hp.rest_step_size, adam_hp.beta1, adam_hp.beta2,
++            adam_hp.rest_bc2_sqrt, adam_hp.eps
++        );
+     }
+ }
+ 
+@@ -3218,7 +3248,7 @@
+     // Early exit for threadgroups entirely beyond N
+     if (bid * RS_TG_SIZE >= N) return;
+ 
+-    threadgroup uchar shared_digits[RS_TG_SIZE];
++    threadgroup uint digit_bitplanes[RS_TG_SIZE / 32][8];
+ 
+     uint global_idx = bid * RS_TG_SIZE + tid;
+ 
+@@ -3234,32 +3264,24 @@
+         my_digit = extract_bits((uint64_t)my_key, shift, 8);
+     }
+ 
+-    // Store digits for cross-simdgroup rank computation
+-    shared_digits[tid] = (uchar)my_digit;
++    // Bit-plane ballots preserve the stable rank without scanning individual digits.
++    for (uint bit = 0; bit < 8; ++bit) {
++        uint mask = uint((simd_vote::vote_t)simd_ballot((my_digit & (1u << bit)) != 0u));
++        if (sg_lane == 0) digit_bitplanes[sg_id][bit] = mask;
++    }
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-    // Hybrid rank: SIMD broadcast for intra-simdgroup, shared memory for cross-simdgroup.
+-    // Intra-simdgroup: all 32 lanes call simd_broadcast uniformly, each accumulates
+-    // only matches from lanes with lower index.
+-    uint sg_rank = 0;
+-    for (ushort l = 0; l < 32; l++) {
+-        uint other = simd_broadcast(my_digit, l);
+-        if (l < sg_lane && other == my_digit) sg_rank++;
+-    }
+-
+-    // Cross-simdgroup: vectorized scan of preceding simdgroups via shared memory
+-    uint cross_rank = 0;
+-    uint preceding_end = sg_id * 32;
+-    uint full_words = preceding_end / 4;
+-    threadgroup uint* digits_u32 = (threadgroup uint*)shared_digits;
+-    for (uint i = 0; i < full_words; i++) {
+-        uint four = digits_u32[i];
+-        if (((four >>  0) & 0xFF) == my_digit) cross_rank++;
+-        if (((four >>  8) & 0xFF) == my_digit) cross_rank++;
+-        if (((four >> 16) & 0xFF) == my_digit) cross_rank++;
+-        if (((four >> 24) & 0xFF) == my_digit) cross_rank++;
+-    }
+-    uint rank = cross_rank + sg_rank;
++    uint rank = 0;
++    for (uint group = 0; group <= sg_id; ++group) {
++        uint matches = 0xFFFFFFFFu;
++        for (uint bit = 0; bit < 8; ++bit) {
++            uint mask = digit_bitplanes[group][bit];
++            matches &= (my_digit & (1u << bit)) != 0u ? mask : ~mask;
++        }
++        // Valid elements precede the padded tail, so earlier lanes are all valid.
++        if (group == sg_id) matches &= (1u << sg_lane) - 1u;
++        rank += popcount(matches);
++    }
+ 
+     // Write to global output at computed position
+     if (valid) {
+@@ -4019,7 +4041,7 @@ constant float GAUSS_1D[11] = {
+     0.2130055377f, 0.1093606895f, 0.0360007721f, 0.0075987581f, 0.0010283801f
+ };
+ 
+-#define SSIM_TG 8
++#define SSIM_TG 16
+ 
+ // Forward pass 1: horizontal convolution of rendered and gt.
+ // For each pixel, computes 5 horizontal partial sums per channel:
+@@ -4472,9 +4494,11 @@ kernel void densify_classify_kernel(
+     constant int& check_screen       [[buffer(9)]],
+     device int* split_flag           [[buffer(10)]],
+     device int* dup_flag             [[buffer(11)]],
++    constant int& cull_only          [[buffer(14)]],
+     uint idx [[thread_position_in_grid]]
+ ) {
+     if (idx >= (uint)N) return;
++    if (cull_only) { split_flag[idx] = 0; dup_flag[idx] = 0; return; }
+     float vc = vis_counts[idx];
+     if (vc <= 0.0f) { split_flag[idx] = 0; dup_flag[idx] = 0; return; }
+ 
+diff --git a/core/metal/msplat_metal.mm b/core/metal/msplat_metal.mm
+--- a/core/metal/msplat_metal.mm
++++ b/core/metal/msplat_metal.mm
+@@ -19,6 +19,7 @@
+ #include <cstdio>
+ #include <cstring>
+ #include <limits>
++#include <random>
+ #include <stdexcept>
+ #include <string>
+ #import <mach/mach_time.h>
+@@ -1038,7 +1039,7 @@
+                 {{np, 2}, DType::Float32}, {{np}, DType::Int64},
+                 {{(np + 1023) / 1024}, DType::Int64},
+             });
+-            fwd_num_points = np;
++            fwd_num_points = -1;
+             xys = mtensor_empty(dev, {np, 2}, DType::Float32);
+             depths = mtensor_empty(dev, {np}, DType::Float32);
+             radii_out = mtensor_empty(dev, {np}, DType::Int32);
+@@ -1048,43 +1049,63 @@
+             aabb = mtensor_empty(dev, {np, 2}, DType::Float32);
+             cum_tiles_hit = mtensor_empty(dev, {np}, DType::Int64);
+             block_totals = mtensor_empty(dev, {(np + 1023) / 1024}, DType::Int64);
++            fwd_num_points = np;
+         }
+         if (cap > packed_capacity) {
+             reserve_raster_allocation(dev, {
+                 {{cap}, DType::Int32}, {{cap, 3}, DType::Float32},
+                 {{cap, 3}, DType::Float32}, {{cap, 3}, DType::Float32},
+             });
+-            packed_capacity = cap;
++            packed_capacity = 0;
+             gaussian_ids = mtensor_empty(dev, {cap}, DType::Int32);
+             packed_xy_opac = mtensor_empty(dev, {cap, 3}, DType::Float32);
+             packed_conic = mtensor_empty(dev, {cap, 3}, DType::Float32);
+             packed_rgb = mtensor_empty(dev, {cap, 3}, DType::Float32);
++            packed_capacity = cap;
+         }
+         if (ih != img_height || iw != img_width) {
+-            reserve_raster_allocation(dev, {
+-                {{ih, iw, 3}, DType::Float32}, {{ih, iw}, DType::Float32},
+-                {{ih, iw}, DType::Int32}, {{(int64_t)ih, (int64_t)iw, 9}, DType::Float32},
+-                {{(int64_t)ih, (int64_t)iw, 15}, DType::Float32},
+-                {{ih, iw, 3}, DType::Float32},
+-            });
++            const uint64_t pixels = checked_mul_u64(ih, iw, "sizing image workspace");
++            const auto fits = [&](const MTensor &tensor, uint64_t channels) {
++                return tensor.defined() &&
++                    pixels <= tensor.buffer().length / (channels * tensor.elementSize());
++            };
++            if (!fits(out_img, 3) || !fits(final_Ts, 1) || !fits(final_idx, 1) ||
++                !fits(loss_intermediates, 9) || !fits(ssim_h_buf, 15) || !fits(v_rendered, 3)) {
++                reserve_raster_allocation(dev, {
++                    {{ih, iw, 3}, DType::Float32}, {{ih, iw}, DType::Float32},
++                    {{ih, iw}, DType::Int32}, {{(int64_t)ih, (int64_t)iw, 9}, DType::Float32},
++                    {{(int64_t)ih, (int64_t)iw, 15}, DType::Float32},
++                    {{ih, iw, 3}, DType::Float32},
++                });
++                img_height = 0; img_width = 0;
++                out_img = mtensor_empty(dev, {ih, iw, 3}, DType::Float32);
++                final_Ts = mtensor_empty(dev, {ih, iw}, DType::Float32);
++                final_idx = mtensor_empty(dev, {ih, iw}, DType::Int32);
++                loss_intermediates = mtensor_empty(dev, {(int64_t)ih, (int64_t)iw, 9}, DType::Float32);
++                ssim_h_buf = mtensor_empty(dev, {(int64_t)ih, (int64_t)iw, 15}, DType::Float32);
++                v_rendered = mtensor_empty(dev, {ih, iw, 3}, DType::Float32);
++            } else {
++                img_height = 0; img_width = 0;
++                out_img = out_img.view({ih, iw, 3});
++                final_Ts = final_Ts.view({ih, iw});
++                final_idx = final_idx.view({ih, iw});
++                loss_intermediates = loss_intermediates.view({ih, iw, 9});
++                ssim_h_buf = ssim_h_buf.view({ih, iw, 15});
++                v_rendered = v_rendered.view({ih, iw, 3});
++            }
+             img_height = ih; img_width = iw;
+-            out_img = mtensor_empty(dev, {ih, iw, 3}, DType::Float32);
+-            final_Ts = mtensor_empty(dev, {ih, iw}, DType::Float32);
+-            final_idx = mtensor_empty(dev, {ih, iw}, DType::Int32);
+-            loss_intermediates = mtensor_empty(dev, {(int64_t)ih, (int64_t)iw, 9}, DType::Float32);
+-            ssim_h_buf = mtensor_empty(dev, {(int64_t)ih, (int64_t)iw, 15}, DType::Float32);
+-            v_rendered = mtensor_empty(dev, {ih, iw, 3}, DType::Float32);
+         }
+         if (nt != num_tiles) {
+             reserve_raster_allocation(dev, {
+                 {{nt, 2}, DType::Int32}, {{nt}, DType::Int32},
+                 {{nt}, DType::Int32}, {{(int64_t)nt * kFastTileElements}, DType::Int64},
+             });
+-            num_tiles = nt;
++            num_tiles = -1;
+             tile_bins = mtensor_empty(dev, {nt, 2}, DType::Int32);
+             tile_offsets = mtensor_empty(dev, {nt}, DType::Int32);
+             tile_scatter_counters = mtensor_empty(dev, {nt}, DType::Int32);
+             prealloc_bins = mtensor_empty(dev, {(int64_t)nt * kFastTileElements}, DType::Int64);
++            num_tiles = nt;
+         }
+         if (!loss_sum.defined()) {
+             reserve_raster_allocation(dev, {{{1}, DType::Float32}});
+@@ -1103,7 +1124,7 @@
+             }
+             stats[kRasterStatFallbackCount] = static_cast<uint32_t>(g_initial_raster_fallback_count);
+         }
+-        if (!exact_dispatch_args.defined()) {
++        if (!exact_dispatch_args.defined() || !exact_timing_flags.defined()) {
+             reserve_raster_allocation(dev, {
+                 {{6, 3}, DType::Int32},
+                 {{static_cast<int64_t>(kExactRasterTimingSlotCount)}, DType::Int32},
+@@ -1115,18 +1136,19 @@
+                 DType::Int32
+             );
+         }
+-        if (!exact_isect_ids.defined()) {
++        if (exact_capacity == 0 || !exact_isect_ids.defined()) {
+             reserve_raster_allocation(dev, {
+                 {{1}, DType::Int64}, {{1}, DType::Int64},
+                 {{1}, DType::Int32}, {{256}, DType::Int32},
+                 {{256}, DType::Int32},
+             });
+-            exact_capacity = 1;
++            exact_capacity = 0;
+             exact_isect_ids = mtensor_empty(dev, {1}, DType::Int64);
+             exact_sort_keys_tmp = mtensor_empty(dev, {1}, DType::Int64);
+             exact_sort_vals_tmp = mtensor_empty(dev, {1}, DType::Int32);
+             exact_sort_counts = mtensor_empty(dev, {256}, DType::Int32);
+             exact_sort_digit_offsets = mtensor_empty(dev, {256}, DType::Int32);
++            exact_capacity = 1;
+         }
+     }
+ 
+@@ -1143,7 +1165,7 @@
+             });
+ #endif
+             reserve_raster_allocation(dev, requests);
+-            bwd_num_points = np;
++            bwd_num_points = -1;
+             v_xy = mtensor_empty(dev, {np, 2}, DType::Float32);
+             v_conic = mtensor_empty(dev, {np, 3}, DType::Float32);
+             v_colors_rast = mtensor_empty(dev, {np, 3}, DType::Float32);
+@@ -1153,6 +1175,7 @@
+             v_scale = mtensor_empty(dev, {np, 3}, DType::Float32);
+             v_quat = mtensor_empty(dev, {np, 4}, DType::Float32);
+ #endif
++            bwd_num_points = np;
+         }
+     }
+ 
+@@ -1172,13 +1195,13 @@
+         uint64_t total = 0;
+         for (const MTensor *tensor : tensors) {
+             if (tensor->defined()) {
+-                total = checked_add_u64(total, tensor->nbytes(), "accounting raster cache");
++                total = checked_add_u64(total, tensor->buffer().length, "accounting raster cache");
+             }
+         }
+ #ifdef MSPLAT_ENABLE_RASTER_TEST_HOOKS
+         for (const MTensor *tensor : {&v_mean3d, &v_scale, &v_quat}) {
+             if (tensor->defined()) {
+-                total = checked_add_u64(total, tensor->nbytes(), "accounting raster cache");
++                total = checked_add_u64(total, tensor->buffer().length, "accounting raster cache");
+             }
+         }
+ #endif
+@@ -1842,13 +1865,12 @@
+     const int64_t capacity = static_cast<int64_t>(targetCapacity);
+     const int64_t radixCount = ((capacity + 255) / 256) * 256;
+     if (growPacked) {
+-        g_tcache.packed_capacity = capacity;
+         g_tcache.gaussian_ids = mtensor_empty(context->device, {capacity}, DType::Int32);
+         g_tcache.packed_xy_opac = mtensor_empty(context->device, {capacity, 3}, DType::Float32);
+         g_tcache.packed_conic = mtensor_empty(context->device, {capacity, 3}, DType::Float32);
+         g_tcache.packed_rgb = mtensor_empty(context->device, {capacity, 3}, DType::Float32);
+-    }
+-    g_tcache.exact_capacity = capacity;
++        g_tcache.packed_capacity = capacity;
++    }
+     g_tcache.exact_isect_ids = mtensor_empty(context->device, {capacity}, DType::Int64);
+     g_tcache.exact_sort_keys_tmp = mtensor_empty(context->device, {capacity}, DType::Int64);
+     g_tcache.exact_sort_vals_tmp = mtensor_empty(context->device, {capacity}, DType::Int32);
+@@ -1858,6 +1880,7 @@
+         {256},
+         DType::Int32
+     );
++    g_tcache.exact_capacity = capacity;
+     uint64_t trackedBytesAfterGrowth = g_tcache.exact_allocation_bytes();
+     if (growPacked) {
+         trackedBytesAfterGrowth = checked_add_u64(
+@@ -2362,6 +2385,7 @@
+     const std::array<uint32_t, 4> &tile_bounds,
+     const std::array<uint32_t, 4> &image_size,
+     uint32_t tile_culling_enabled,
++    bool force_exact,
+     MTensor &xys,
+     MTensor &depths,
+     MTensor &radii,
+@@ -2441,6 +2465,9 @@
+     ENC_SCALAR(enc, timingSlot, 10);
+     [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
++
++    // A normal fast overflow cannot fit the one-item sentinel capacity.
++    if (capacity == 1 && !force_exact && !g_force_exact_for_testing) return;
+ 
+     [enc setComputePipelineState:ctx->clear_exact_tile_bins_kernel_cpso];
+     ENC_BUF(enc, tile_bins, 0); ENC_SCALAR(enc, num_tiles, 1);
+@@ -2730,7 +2757,7 @@
+                 encode_exact_raster_fallback(
+                     ctx, encoder, num_points_u32, static_cast<uint32_t>(num_tiles),
+                     exact_capacity_u32, *tile_bounds_arr, *img_size_dim3,
+-                    tile_culling_enabled, xys, depths, radii_out, aabb,
++                    tile_culling_enabled, force_exact, xys, depths, radii_out, aabb,
+                     conics, colors, opacities, gaussian_ids, tile_bins,
+                     packed_xy_opac, packed_conic, packed_rgb
+                 );
+@@ -3120,8 +3147,8 @@
+     // Fused loss: ssim_h_fwd → fused_v_fwd_h_bwd → ssim_v_bwd
+     // Eliminates loss_intermediates round-trip (130 MB/iter bandwidth saved).
+     auto encode_loss_fwd_bwd = [&](id<MTLComputeCommandEncoder> enc) {
+-        MTLSize tg = MTLSizeMake(8, 8, 1);
+-        // Each SSIM stage cooperatively fills threadgroup memory with all 64
++        MTLSize tg = MTLSizeMake(16, 16, 1);
++        // Each SSIM stage cooperatively fills threadgroup memory with all 256
+         // threads. Dispatch complete groups and let the kernels mask edge pixels.
+         MTLSize loss_threadgroups = MTLSizeMake(
+             (static_cast<NSUInteger>(img_width) + tg.width - 1) / tg.width,
+@@ -3166,7 +3193,7 @@
+         ENC_BUF(enc, final_idx, 9); ENC_BUF(enc, v_rendered, 10);
+         ENC_BUF(enc, v_xy, 11); ENC_BUF(enc, v_conic, 12);
+         ENC_BUF(enc, v_colors_rast, 13); ENC_BUF(enc, v_opacity, 14);
+-        [enc dispatchThreadgroups:num_tg threadsPerThreadgroup:MTLSizeMake(RAST_BLOCK_X, RAST_BLOCK_Y, 1)];
++        [enc dispatchThreadgroups:num_tg threadsPerThreadgroup:MTLSizeMake(RAST_BLOCK_X, RAST_BLOCK_Y / 2, 1)];
+     };
+ 
+     // Packed SH Adam hyperparameters (must match SHAdamParams in .metal)
+@@ -3209,9 +3236,10 @@
+     }
+ 
+     auto encode_sh_adam = [&](id<MTLComputeCommandEncoder> enc) {
++        const NSUInteger channel_count = (NSUInteger)num_points * 3;
+         NSUInteger tpg = MIN(
+             ctx->sh_adam_backward_kernel_cpso.maxTotalThreadsPerThreadgroup,
+-            (NSUInteger)num_points
++            channel_count
+         );
+         [enc setComputePipelineState:ctx->sh_adam_backward_kernel_cpso];
+         ENC_SCALAR(enc, num_points, 0); ENC_BUF(enc, means3d, 1);
+@@ -3227,7 +3255,7 @@
+         [enc setBuffer:adam_exp_avg_sq[4].buffer() offset:0 atIndex:12];
+         [enc setBytes:sh_adam_hp.get() length:sizeof(SHAdamParams) atIndex:13];
+         ENC_BUF(enc, g_tcache.raster_stats, 14);
+-        [enc dispatchThreads:MTLSizeMake(num_points, 1, 1)
++        [enc dispatchThreads:MTLSizeMake(channel_count, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
+     };
+ 
+@@ -3422,7 +3450,7 @@
+                 encode_exact_raster_fallback(
+                     ctx, enc, num_points_u32, static_cast<uint32_t>(num_tiles),
+                     exact_capacity_u32, *tile_bounds_arr, *img_size_dim3,
+-                    tile_culling_enabled, xys, depths, radii_out, aabb,
++                    tile_culling_enabled, false, xys, depths, radii_out, aabb,
+                     conics, colors, opacities, gaussian_ids, tile_bins,
+                     packed_xy_opac, packed_conic, packed_rgb
+                 );
+@@ -3558,7 +3586,7 @@
+                 encode_exact_raster_fallback(
+                     ctx, enc, num_points_u32, static_cast<uint32_t>(num_tiles),
+                     exact_capacity_u32, *tile_bounds_arr, *img_size_dim3,
+-                    tile_culling_enabled, xys, depths, radii_out, aabb,
++                    tile_culling_enabled, false, xys, depths, radii_out, aabb,
+                     conics, colors, opacities, gaussian_ids, tile_bins,
+                     packed_xy_opac, packed_conic, packed_rgb
+                 );
+@@ -3587,7 +3615,8 @@
+ 
+ // ============================================================================
+ // GPU-native densification (v34 Phase 3)
+-// Entire classify → grow → cull → compact pipeline in one compute encoder.
++// Generating passes drain classify/prefix before CPU samples, then append/compact and drain.
++// Prefilled samples keep the entire pipeline in one compute encoder.
+ // Returns new num_active after densification.
+ // ============================================================================
+ int msplat_densify(
+@@ -3606,13 +3635,16 @@
+     MTensor &split_prefix, MTensor &dup_prefix,
+     MTensor &keep_flag, MTensor &keep_prefix,
+     MTensor &block_totals, MTensor &compact_scratch,
+-    MTensor &random_samples
++    MTensor &random_samples,
++    int random_seed,
++    bool generate_random_samples
+ ) {
+     MetalContext* ctx = get_global_context();
+ 
+-    // Worst case: each of N gaussians splits (2 children) + dups (1 copy) = 3N
+-    int worst_case = 3 * N;
+-    assert(worst_case <= buf_capacity && "gpu_densify: 3*N exceeds buf_capacity");
++    // Only positive infinity guarantees that classification emits no children.
++    const bool cull_only = std::isinf(grad_thresh) && grad_thresh > 0.0f;
++    int worst_case = cull_only ? N : 3 * N;
++    assert(worst_case <= buf_capacity && "gpu_densify: dispatch span exceeds buf_capacity");
+ 
+     float log_size_fac = std::log(1.6f);
+ 
+@@ -3641,13 +3673,7 @@
+     int check_huge_int = check_huge;
+     int check_screen_cull_int = check_screen_cull;
+ 
+-    id<MTLCommandBuffer> command_buffer = ctx->getCommandBuffer();
+-    assert(command_buffer && "Failed to retrieve command buffer reference");
+-
+-    dispatch_sync(ctx->d_queue, ^(){
+-        id<MTLComputeCommandEncoder> enc = [command_buffer computeCommandEncoder];
+-        assert(enc && "Failed to create compute command encoder");
+-
++    auto encode_classify_prefix = [&](id<MTLComputeCommandEncoder> enc) {
+         // ---- Stage 1: Classify (split/dup) ----
+         {
+             NSUInteger tpg = MIN(ctx->densify_classify_kernel_cpso.maxTotalThreadsPerThreadgroup, (NSUInteger)N);
+@@ -3664,6 +3690,8 @@
+             ENC_SCALAR(enc, check_screen_int, 9);
+             ENC_BUF(enc, split_flag, 10);
+             ENC_BUF(enc, dup_flag, 11);
++            int cull_only_int = cull_only ? 1 : 0;
++            ENC_SCALAR(enc, cull_only_int, 14);
+             [enc dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
+         }
+         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+@@ -3700,6 +3728,9 @@
+         }
+         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+ 
++    };
++
++    auto encode_append_compact = [&](id<MTLComputeCommandEncoder> enc) {
+         // ---- Stage 4: Append split children ----
+         {
+             NSUInteger tpg = MIN(ctx->densify_append_split_kernel_cpso.maxTotalThreadsPerThreadgroup, (NSUInteger)N);
+@@ -3842,10 +3873,48 @@
+             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+         }
+ 
++    };
++
++    if (generate_random_samples) {
++        if (N <= 0) {
++            throw std::invalid_argument("msplat: split sample generation requires a positive point count");
++        }
++        {
++            id<MTLCommandBuffer> classify_buffer = ctx->getCommandBuffer();
++            assert(classify_buffer && "Failed to retrieve command buffer reference");
++            dispatch_sync(ctx->d_queue, ^(){
++                id<MTLComputeCommandEncoder> enc = [classify_buffer computeCommandEncoder];
++                assert(enc && "Failed to create compute command encoder");
++                encode_classify_prefix(enc);
++                [enc endEncoding];
++            });
++        }
++        msplat_gpu_sync();
++        const int split_count = split_prefix.data<int32_t>()[N - 1];
++        const int64_t sample_count = 6LL * split_count;
++        if (split_count < 0 || split_count > N || sample_count > random_samples.numel()) {
++            throw std::runtime_error("msplat: split sample count exceeds the admitted buffer");
++        }
++        if (sample_count > 0) {
++            std::mt19937 rng(random_seed);
++            std::normal_distribution<float> dist(0.0f, 1.0f);
++            float *p = random_samples.data<float>();
++            for (int64_t i = 0; i < sample_count; i++) p[i] = dist(rng);
++        }
++    }
++
++    // A generating pass drained its classify buffer; acquire the append buffer afresh.
++    id<MTLCommandBuffer> append_buffer = ctx->getCommandBuffer();
++    assert(append_buffer && "Failed to retrieve command buffer reference");
++    dispatch_sync(ctx->d_queue, ^(){
++        id<MTLComputeCommandEncoder> enc = [append_buffer computeCommandEncoder];
++        assert(enc && "Failed to create compute command encoder");
++        if (!generate_random_samples) encode_classify_prefix(enc);
++        encode_append_compact(enc);
+         [enc endEncoding];
+     });
+ 
+-    // Single GPU→CPU sync: read new_count from keep_prefix[worst_case - 1]
++    // Final GPU→CPU sync: read new_count from keep_prefix[worst_case - 1]
+     msplat_gpu_sync();
+     int new_count = keep_prefix.data<int32_t>()[worst_case - 1];
+     return new_count;
+diff --git a/core/src/input_data.cpp b/core/src/input_data.cpp
+index f3a82a7..2f873dc 100644
+--- a/core/src/input_data.cpp
++++ b/core/src/input_data.cpp
+@@ -51,7 +51,7 @@ void Camera::loadImage(float downscaleFactor) {
+     image = std::move(raw);
+ }
+ 
+-Image Camera::getImage(int downscaleFactor) {
++const Image& Camera::getImage(int downscaleFactor) {
+     if (downscaleFactor <= 1) return image;
+ 
+     auto it = imagePyramids.find(downscaleFactor);
+@@ -60,14 +60,13 @@ Image Camera::getImage(int downscaleFactor) {
+     int newW = image.width / downscaleFactor;
+     int newH = image.height / downscaleFactor;
+     Image scaled = resizeArea(image, newW, newH);
+-    imagePyramids[downscaleFactor] = scaled;
+-    return scaled;
++    return imagePyramids.emplace(downscaleFactor, std::move(scaled)).first->second;
+ }
+ 
+ MTensor& Camera::getGPUImage(int downscaleFactor) {
+     auto it = mtensorImageCache.find(downscaleFactor);
+     if (it != mtensorImageCache.end()) return it->second;
+-    Image img = getImage(downscaleFactor);
++    const Image& img = getImage(downscaleFactor);
+     MTensor mt = gpu_empty({img.height, img.width, 3}, DType::Float32);
+     memcpy(mt.data_ptr(), img.ptr(), img.width * img.height * 3 * sizeof(float));
+     mtensorImageCache[downscaleFactor] = mt;
+diff --git a/core/src/model.cpp b/core/src/model.cpp
+--- a/core/src/model.cpp
++++ b/core/src/model.cpp
+@@ -10,6 +10,9 @@
+ #include <stdexcept>
+ #include <type_traits>
+ #include <utility>
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
+ #include "model.hpp"
+ #include "kdtree_tensor.hpp"
+ #include "msplat.hpp"
+@@ -235,19 +238,20 @@
+     }
+ }
+ 
+-void Model::ensureDensificationCompactScratch(int pointCount){
++void Model::ensureDensificationCompactScratch(int pointCount, bool cullOnly){
+     if (pointCount <= 0 || pointCount > INT_MAX / 3 ||
+-        buf_capacity < 3 * pointCount || featuresRest_buf.stride0() <= 0) {
++        buf_capacity < (cullOnly ? pointCount : 3 * pointCount) || featuresRest_buf.stride0() <= 0) {
+         throw std::runtime_error("Cannot allocate inconsistent densification scratch memory");
+     }
++    // Splits replace parents, and each source can add at most one surviving row.
+     const int64_t requiredElements =
+-        3LL * static_cast<int64_t>(pointCount) * featuresRest_buf.stride0();
++        2LL * static_cast<int64_t>(pointCount) * featuresRest_buf.stride0();
+     if (densify_compact_scratch.defined() &&
+         densify_compact_scratch.numel() >= requiredElements) {
+         return;
+     }
+     densify_compact_scratch.reset();
+-    densify_compact_scratch = gpu_zeros({requiredElements}, DType::Float32);
++    densify_compact_scratch = gpu_empty({requiredElements}, DType::Float32);
+ }
+ 
+ void Model::ensureCapacity(int needed){
+@@ -264,7 +268,7 @@
+     auto grow = [&](MTensor &buf, MTensor &view) {
+         auto shape = buf.shape();
+         shape[0] = new_cap;
+-        MTensor new_buf = gpu_zeros(shape, DType::Float32);
++        MTensor new_buf = gpu_empty(shape, DType::Float32);
+         size_t copy_bytes = num_active * buf.stride0() * sizeof(float);
+         memcpy(new_buf.data_ptr(), buf.data_ptr(), copy_bytes);
+         MTensor new_view = new_buf.view(num_active);
+@@ -336,22 +340,9 @@
+ 
+         if (doDensification || doTailCull){
+             int numPointsBefore = num_active;
+-            // Unconditional, including for cull-only passes that cannot grow:
+-            // ensureDensificationCompactScratch requires buf_capacity >= 3 * pointCount
+-            // and throws otherwise, so a cull following a growth pass would trip that
+-            // precondition. Sizing the scratch by phase would need the compaction
+-            // kernels to agree, and buys nothing - capacity is already 3N by the time
+-            // the tail phase begins.
+-            ensureCapacity(3 * num_active);  // worst case: every gaussian splits
+-            ensureDensificationCompactScratch(num_active);
+-
+-            if (doDensification) {
+-                // Fill random samples for splits (CPU randn, shared memory)
+-                std::mt19937 rng(step);
+-                std::normal_distribution<float> dist(0.0f, 1.0f);
+-                float *p = densify_random_samples.data<float>();
+-                for (int64_t i = 0; i < 2 * num_active * 3; i++) p[i] = dist(rng);
+-            }
++            // Cull-only passes have no children; growth still reserves the full 3N span.
++            ensureCapacity(doTailCull ? num_active : 3 * num_active);
++            ensureDensificationCompactScratch(num_active, doTailCull);
+ 
+             float half_max_dim = 0.5f * static_cast<float>((std::max)(lastWidth, lastHeight));
+             // Both screen-size gates keep their original window. Widening the cull gate
+@@ -399,7 +390,8 @@
+                 densify_split_prefix, densify_dup_prefix,
+                 densify_keep_flag, densify_keep_prefix,
+                 densify_block_totals, densify_compact_scratch,
+-                densify_random_samples
++                densify_random_samples,
++                step, doDensification
+             );
+ 
+             num_active = new_count;
+@@ -491,7 +483,20 @@
+         throw std::runtime_error("Checkpoint tensors must be float32");
+     }
+     const float *values = tensor.data<float>();
+-    for (int64_t index = 0; index < tensor.numel(); ++index) {
++    const int64_t count = tensor.numel();
++    int64_t index = 0;
++#if defined(__aarch64__)
++    const uint32x4_t exponent_mask = vdupq_n_u32(0x7f800000u);
++    while (count - index >= 4) {
++        const uint32x4_t bits = vreinterpretq_u32_f32(vld1q_f32(values + index));
++        const uint32x4_t nonfinite = vceqq_u32(vandq_u32(bits, exponent_mask), exponent_mask);
++        if (vmaxvq_u32(nonfinite) != 0u) {
++            throw std::runtime_error(std::string("Checkpoint tensor contains a non-finite value for ") + label);
++        }
++        index += 4;
++    }
++#endif
++    for (; index < count; ++index) {
+         if (!std::isfinite(values[index])) {
+             throw std::runtime_error(std::string("Checkpoint tensor contains a non-finite value for ") + label);
+         }
+@@ -662,6 +667,8 @@
+     }
+ 
+     releaseOptimizers();
++    means.reset(); scales.reset(); quats.reset();
++    featuresDc.reset(); featuresRest.reset(); opacities.reset();
+     xysGradNorm.reset();
+     visCounts.reset();
+     max2DSize.reset();
+diff --git a/core/metal/bindings.h b/core/metal/bindings.h
+--- a/core/metal/bindings.h
++++ b/core/metal/bindings.h
+@@ -281,7 +281,9 @@
+     MTensor &split_prefix, MTensor &dup_prefix,
+     MTensor &keep_flag, MTensor &keep_prefix,
+     MTensor &block_totals, MTensor &compact_scratch,
+-    MTensor &random_samples
++    MTensor &random_samples,
++    int random_seed = 0,
++    bool generate_random_samples = false
+ );
+ 
+ #endif

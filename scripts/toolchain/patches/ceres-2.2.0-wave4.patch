@@ -1,0 +1,1901 @@
+--- a/internal/ceres/block_random_access_matrix.cc
++++ b/internal/ceres/block_random_access_matrix.cc
+@@ -30,7 +30,25 @@
+
+ #include "ceres/block_random_access_matrix.h"
+
++#include <thread>
++
+ namespace ceres::internal {
++
++void CellMutex::LockSlow() noexcept {
++  do {
++    for (int spins = 0; locked_.load(std::memory_order_relaxed); ++spins) {
++      if (spins == 64) {
++        std::this_thread::yield();
++        spins = 0;
++      }
++#if defined(__aarch64__)
++      asm volatile("yield");
++#elif defined(__i386__) || defined(__x86_64__)
++      asm volatile("pause");
++#endif
++    }
++  } while (!try_lock());
++}
+
+ BlockRandomAccessMatrix::~BlockRandomAccessMatrix() = default;
+
+--- a/internal/ceres/block_random_access_matrix.h
++++ b/internal/ceres/block_random_access_matrix.h
+@@ -33,7 +33,7 @@
+ #ifndef CERES_INTERNAL_BLOCK_RANDOM_ACCESS_MATRIX_H_
+ #define CERES_INTERNAL_BLOCK_RANDOM_ACCESS_MATRIX_H_
+
+-#include <mutex>
++#include <atomic>
+
+ #include "ceres/internal/export.h"
+
+@@ -78,18 +78,38 @@
+ //
+ //  if (cell != nullptr) {
+ //     MatrixRef m(cell->values, row_stride, col_stride);
+-//     std::lock_guard<std::mutex> l(&cell->m);
++//     std::lock_guard<CellMutex> l(cell->m);
+ //     m.block(row, col, row_block_size, col_block_size) = ...
+ //  }
+
+-// Structure to carry a pointer to the array containing a cell and the
+-// mutex guarding it.
++// Cell updates hold the lock only for the small block accumulation.
++class CERES_NO_EXPORT CellMutex {
++ public:
++  void lock() noexcept {
++    if (!try_lock()) {
++      LockSlow();
++    }
++  }
++
++  bool try_lock() noexcept {
++    return !locked_.exchange(true, std::memory_order_acquire);
++  }
++
++  void unlock() noexcept { locked_.store(false, std::memory_order_release); }
++
++ private:
++  void LockSlow() noexcept;
++
++  std::atomic<bool> locked_{false};
++};
++
++// The values of a cell and the mutex guarding them.
+ struct CERES_NO_EXPORT CellInfo {
+   CellInfo() = default;
+   explicit CellInfo(double* values) : values(values) {}
+
+   double* values{nullptr};
+-  std::mutex m;
++  CellMutex m;
+ };
+
+ class CERES_NO_EXPORT BlockRandomAccessMatrix {
+--- a/internal/ceres/block_random_access_sparse_matrix.cc
++++ b/internal/ceres/block_random_access_sparse_matrix.cc
+@@ -30,15 +30,13 @@
+
+ #include "ceres/block_random_access_sparse_matrix.h"
+
+-#include <algorithm>
++#include <limits>
+ #include <memory>
+ #include <set>
+ #include <utility>
+ #include <vector>
+
+ #include "ceres/internal/export.h"
+-#include "ceres/parallel_vector_ops.h"
+-#include "ceres/triplet_sparse_matrix.h"
+ #include "ceres/types.h"
+ #include "glog/logging.h"
+
+@@ -47,6 +45,17 @@
+ BlockRandomAccessSparseMatrix::BlockRandomAccessSparseMatrix(
+     const std::vector<Block>& blocks,
+     const std::set<std::pair<int, int>>& block_pairs,
++    ContextImpl* context,
++    int num_threads)
++    : BlockRandomAccessSparseMatrix(
++          blocks,
++          std::vector<std::pair<int, int>>(block_pairs.begin(), block_pairs.end()),
++          context,
++          num_threads) {}
++
++BlockRandomAccessSparseMatrix::BlockRandomAccessSparseMatrix(
++    const std::vector<Block>& blocks,
++    const std::vector<std::pair<int, int>>& block_pairs,
+     ContextImpl* context,
+     int num_threads)
+     : blocks_(blocks), context_(context), num_threads_(num_threads) {
+@@ -67,7 +76,7 @@
+   // Pairs of block indices are sorted lexicographically, thus pairs
+   // corresponding to a single row-block are stored in segments of index pairs
+   // with constant row-block index and increasing column-block index.
+-  // CompressedRowBlockStructure is created by traversing block_pairs set.
++  // Traverse the pairs in the same order as the output cells.
+   for (int row_block_id = 0; row_block_id < num_blocks; ++row_block_id) {
+     auto& row = block_structure_->rows[row_block_id];
+     row.block = blocks[row_block_id];
+@@ -85,26 +94,73 @@
+   bsm_ = std::make_unique<BlockSparseMatrix>(block_structure_);
+   VLOG(1) << "Matrix Size [" << num_cols << "," << num_cols << "] "
+           << num_nonzeros;
++
++  constexpr size_t kMaxDirectLookupEntries =
++      (16 * 1024 * 1024) / sizeof(CellInfo*);
++  const bool use_direct_lookup =
++      num_blocks == 0 || kMaxDirectLookupEntries / num_blocks >= num_blocks;
++  if (use_direct_lookup) {
++    direct_lookup_.resize(blocks.size() * blocks.size());
++  } else {
++    // Round up to a power of two and keep at least a quarter of the slots
++    // empty so unsuccessful lookups terminate quickly.
++    size_t capacity = 4;
++    while (block_pairs.size() > capacity - capacity / 4) {
++      capacity *= 2;
++    }
++    sparse_lookup_.resize(capacity);
++  }
++
++  cell_infos_ = std::make_unique<CellInfo[]>(block_pairs.size());
++  size_t next_cell = 0;
+   double* values = bsm_->mutable_values();
+   for (int row_block_id = 0; row_block_id < num_blocks; ++row_block_id) {
+     const auto& cells = block_structure_->rows[row_block_id].cells;
+-    for (auto& c : cells) {
++    for (const auto& c : cells) {
+       const int col_block_id = c.block_id;
+-      double* const data = values + c.position;
+-      layout_[IntPairToInt64(row_block_id, col_block_id)] =
+-          std::make_unique<CellInfo>(data);
+-    }
+-  }
++      CellInfo* cell = &cell_infos_[next_cell++];
++      cell->values = values + c.position;
++      if (use_direct_lookup) {
++        direct_lookup_[static_cast<size_t>(row_block_id) * num_blocks +
++                       col_block_id] = cell;
++      } else {
++        const int64_t key = IntPairToInt64(row_block_id, col_block_id);
++        sparse_lookup_[SparseLookupIndex(key)] = {key, cell};
++      }
++    }
++  }
++}
++
++size_t BlockRandomAccessSparseMatrix::SparseLookupIndex(int64_t key) const {
++  uint64_t hash = key;
++  hash = (hash ^ (hash >> 33)) * 0xff51afd7ed558ccdULL;
++  const size_t mask = sparse_lookup_.size() - 1;
++  size_t i = (hash ^ (hash >> 33)) & mask;
++  while (sparse_lookup_[i].cell != nullptr && sparse_lookup_[i].key != key) {
++    i = (i + 1) & mask;
++  }
++  return i;
+ }
+
+ CellInfo* BlockRandomAccessSparseMatrix::GetCell(int row_block_id,
+-                                                 int col_block_id,
+-                                                 int* row,
+-                                                 int* col,
+-                                                 int* row_stride,
+-                                                 int* col_stride) {
+-  const auto it = layout_.find(IntPairToInt64(row_block_id, col_block_id));
+-  if (it == layout_.end()) {
++                                                int col_block_id,
++                                                int* row,
++                                                int* col,
++                                                int* row_stride,
++                                                int* col_stride) {
++  const size_t num_blocks = blocks_.size();
++  if (static_cast<size_t>(row_block_id) >= num_blocks ||
++      static_cast<size_t>(col_block_id) >= num_blocks) {
++    return nullptr;
++  }
++  CellInfo* cell;
++  if (!direct_lookup_.empty()) {
++    cell = direct_lookup_[row_block_id * num_blocks + col_block_id];
++  } else {
++    const int64_t key = IntPairToInt64(row_block_id, col_block_id);
++    cell = sparse_lookup_[SparseLookupIndex(key)].cell;
++  }
++  if (cell == nullptr) {
+     return nullptr;
+   }
+
+@@ -113,7 +169,7 @@
+   *col = 0;
+   *row_stride = blocks_[row_block_id].size;
+   *col_stride = blocks_[col_block_id].size;
+-  return it->second.get();
++  return cell;
+ }
+
+ // Assume that the user does not hold any locks on any cell blocks
+--- a/internal/ceres/block_random_access_sparse_matrix.h
++++ b/internal/ceres/block_random_access_sparse_matrix.h
+@@ -31,10 +31,10 @@
+ #ifndef CERES_INTERNAL_BLOCK_RANDOM_ACCESS_SPARSE_MATRIX_H_
+ #define CERES_INTERNAL_BLOCK_RANDOM_ACCESS_SPARSE_MATRIX_H_
+
++#include <cstddef>
+ #include <cstdint>
+ #include <memory>
+ #include <set>
+-#include <unordered_map>
+ #include <utility>
+ #include <vector>
+
+@@ -51,8 +51,8 @@
+
+ // A thread safe square block sparse implementation of
+ // BlockRandomAccessMatrix. Internally a BlockSparseMatrix is used
+-// for doing the actual storage. This class augments this matrix with
+-// an unordered_map that allows random read/write access.
++// for doing the actual storage. A lookup table provides random access
++// to the cells.
+ class CERES_NO_EXPORT BlockRandomAccessSparseMatrix
+     : public BlockRandomAccessMatrix {
+  public:
+@@ -62,6 +62,13 @@
+   BlockRandomAccessSparseMatrix(
+       const std::vector<Block>& blocks,
+       const std::set<std::pair<int, int>>& block_pairs,
++      ContextImpl* context,
++      int num_threads);
++
++  // The vector overload takes unique pairs in lexicographic order.
++  BlockRandomAccessSparseMatrix(
++      const std::vector<Block>& blocks,
++      const std::vector<std::pair<int, int>>& block_pairs,
+       ContextImpl* context,
+       int num_threads);
+
+@@ -107,15 +114,21 @@
+
+   constexpr static int64_t kRowShift{1ll << 32};
+
++  struct LookupEntry {
++    int64_t key = 0;
++    CellInfo* cell = nullptr;
++  };
++
++  std::size_t SparseLookupIndex(int64_t key) const;
++
+   // row/column block sizes.
+   const std::vector<Block> blocks_;
+   ContextImpl* context_ = nullptr;
+   const int num_threads_ = 1;
+
+-  // A mapping from <row_block_id, col_block_id> to the position in
+-  // the values array of tsm_ where the block is stored.
+-  using LayoutType = std::unordered_map<int64_t, std::unique_ptr<CellInfo>>;
+-  LayoutType layout_;
++  std::unique_ptr<CellInfo[]> cell_infos_;
++  std::vector<CellInfo*> direct_lookup_;
++  std::vector<LookupEntry> sparse_lookup_;
+
+   // The underlying matrix object which actually stores the cells.
+   std::unique_ptr<BlockSparseMatrix> bsm_;
+--- a/internal/ceres/parallel_for.h
++++ b/internal/ceres/parallel_for.h
+@@ -44,11 +44,11 @@
+
+ namespace ceres::internal {
+
+-// Use a dummy mutex if num_threads = 1.
+-inline decltype(auto) MakeConditionalLock(const int num_threads,
+-                                          std::mutex& m) {
+-  return (num_threads == 1) ? std::unique_lock<std::mutex>{}
+-                            : std::unique_lock<std::mutex>{m};
++// Skip acquiring the mutex if num_threads = 1.
++template <typename Mutex>
++std::unique_lock<Mutex> MakeConditionalLock(int num_threads, Mutex& m) {
++  return (num_threads == 1) ? std::unique_lock<Mutex>{}
++                            : std::unique_lock<Mutex>{m};
+ }
+
+ // Execute the function for every element in the range [start, end) with at most
+--- a/internal/ceres/parameter_block_ordering.cc
++++ b/internal/ceres/parameter_block_ordering.cc
+@@ -30,10 +30,10 @@
+
+ #include "ceres/parameter_block_ordering.h"
+
++#include <algorithm>
+ #include <map>
+ #include <memory>
+ #include <set>
+-#include <unordered_set>
+ #include <vector>
+
+ #include "ceres/graph.h"
+@@ -46,32 +46,187 @@
+ #include "glog/logging.h"
+
+ namespace ceres::internal {
++namespace {
++
++// A Program can be copied or reordered without updating its shared parameter
++// block indices. Use the graph's pointer lookup for those programs.
++int ComputeStableSchurOrderingFromGraph(
++    const Program& program, std::vector<ParameterBlock*>* ordering) {
++  auto graph = CreateHessianGraph(program);
++  for (auto* parameter_block : program.parameter_blocks()) {
++    if (!parameter_block->IsConstant()) {
++      ordering->push_back(parameter_block);
++    }
++  }
++  const int independent_set_size =
++      StableIndependentSetOrdering(*graph, ordering);
++  for (auto* parameter_block : program.parameter_blocks()) {
++    if (parameter_block->IsConstant()) {
++      ordering->push_back(parameter_block);
++    }
++  }
++  return independent_set_size;
++}
++
++}  // namespace
+
+ int ComputeStableSchurOrdering(const Program& program,
+                                std::vector<ParameterBlock*>* ordering) {
+   CHECK(ordering != nullptr);
+   ordering->clear();
+   EventLogger event_logger("ComputeStableSchurOrdering");
+-  auto graph = CreateHessianGraph(program);
+-  event_logger.AddEvent("CreateHessianGraph");
+-
+-  const std::vector<ParameterBlock*>& parameter_blocks =
+-      program.parameter_blocks();
+-  const std::unordered_set<ParameterBlock*>& vertices = graph->vertices();
+-  for (auto* parameter_block : parameter_blocks) {
+-    if (vertices.count(parameter_block) > 0) {
+-      ordering->push_back(parameter_block);
+-    }
+-  }
+-  event_logger.AddEvent("Preordering");
+-
+-  int independent_set_size = StableIndependentSetOrdering(*graph, ordering);
++
++  enum Color : unsigned char { kUnseen, kExcluded, kSelected, kConstant };
++  const auto& parameter_blocks = program.parameter_blocks();
++  const int num_blocks = parameter_blocks.size();
++  std::vector<Color> colors(num_blocks, kUnseen);
++  for (int i = 0; i < num_blocks; ++i) {
++    if (parameter_blocks[i]->index() != i) {
++      return ComputeStableSchurOrderingFromGraph(program, ordering);
++    }
++    if (parameter_blocks[i]->IsConstant()) {
++      colors[i] = kConstant;
++    }
++  }
++
++  // Flatten the residuals into rows of varying block indices. This keeps the
++  // second pass over the rows from revisiting the residual and parameter
++  // objects. Count adjacency slots including duplicate edges on this pass.
++  const auto& residual_blocks = program.residual_blocks();
++  // Bound the scratch space for repeated edges. The graph fallback stores
++  // only distinct edges, even if wide residuals contribute the same clique.
++  constexpr int kMaxResidualArity = 4096;
++  constexpr size_t kMaxAdjacencyEntries = kMaxResidualArity * kMaxResidualArity;
++  std::vector<int> rows;
++  rows.reserve(4 * std::min(residual_blocks.size(), kMaxAdjacencyEntries / 4));
++  std::vector<size_t> offsets(num_blocks + 1, 0);
++  size_t num_adjacency_entries = 0;
++  const auto fallback = [&]() {
++    std::vector<int>().swap(rows);
++    return ComputeStableSchurOrderingFromGraph(program, ordering);
++  };
++  for (const auto* residual_block : residual_blocks) {
++    const int num_parameters = residual_block->NumParameterBlocks();
++    if (num_parameters < 2) {
++      continue;
++    }
++    if (num_parameters > kMaxResidualArity) {
++      return fallback();
++    }
++
++    const size_t row = rows.size();
++    rows.push_back(0);
++    ParameterBlock* const* parameters = residual_block->parameter_blocks();
++    for (int i = 0; i < num_parameters; ++i) {
++      const ParameterBlock* parameter = parameters[i];
++      const int vertex = parameter->index();
++      // A reduced Program uses index -1 for constant blocks outside its
++      // parameter array, which may still appear in a residual.
++      if (vertex >= 0 && vertex < num_blocks &&
++          parameter_blocks[vertex] == parameter && colors[vertex] != kConstant) {
++        rows.push_back(vertex);
++      }
++    }
++
++    const int row_size = rows.size() - row - 1;
++    if (row_size < 2) {
++      rows.resize(row);
++      continue;
++    }
++    num_adjacency_entries += row_size * (row_size - 1);
++    if (num_adjacency_entries > kMaxAdjacencyEntries) {
++      return fallback();
++    }
++    rows[row] = row_size;
++    for (int i = 0; i < row_size; ++i) {
++      offsets[rows[row + i + 1] + 1] += row_size - 1;
++    }
++  }
++  event_logger.AddEvent("ResidualBlockIndices");
++
++  for (int i = 0; i < num_blocks; ++i) {
++    offsets[i + 1] += offsets[i];
++  }
++  std::unique_ptr<int[]> adjacency(new int[offsets.back()]);
++  {
++    std::vector<size_t> next(offsets);
++    for (size_t row = 0; row < rows.size();) {
++      const int row_size = rows[row++];
++      const int* vertices = rows.data() + row;
++      for (int i = 0; i < row_size; ++i) {
++        int* neighbors = adjacency.get() + next[vertices[i]];
++        for (int j = 0; j < i; ++j) {
++          neighbors[j] = vertices[j];
++        }
++        for (int j = i + 1; j < row_size; ++j) {
++          neighbors[j - 1] = vertices[j];
++        }
++        next[vertices[i]] += row_size - 1;
++      }
++      row += row_size;
++    }
++  }
++
++  // Keep one copy of each neighbor. A stamp identifies neighbors already
++  // seen in the current row without clearing the array for each vertex.
++  std::vector<int> degree(num_blocks, 0);
++  std::vector<int> seen(num_blocks, -1);
++  for (int i = 0; i < num_blocks; ++i) {
++    for (size_t j = offsets[i]; j < offsets[i + 1]; ++j) {
++      const int neighbor = adjacency[j];
++      if (seen[neighbor] != i) {
++        seen[neighbor] = i;
++        adjacency[offsets[i] + degree[i]++] = neighbor;
++      }
++    }
++  }
++  event_logger.AddEvent("HessianAdjacency");
++
++  // Sort by distinct neighbor count, keeping program order within each
++  // degree. The maximum degree is bounded by the number of blocks.
++  std::vector<int> positions(num_blocks + 1, 0);
++  for (int i = 0; i < num_blocks; ++i) {
++    if (colors[i] != kConstant) {
++      ++positions[degree[i]];
++    }
++  }
++  int num_vertices = 0;
++  for (int& position : positions) {
++    const int count = position;
++    position = num_vertices;
++    num_vertices += count;
++  }
++  std::vector<int> vertex_queue(num_vertices);
++  for (int i = 0; i < num_blocks; ++i) {
++    if (colors[i] != kConstant) {
++      vertex_queue[positions[degree[i]]++] = i;
++    }
++  }
++
++  ordering->reserve(num_blocks);
++  for (const int vertex : vertex_queue) {
++    if (colors[vertex] != kUnseen) {
++      continue;
++    }
++    ordering->push_back(parameter_blocks[vertex]);
++    colors[vertex] = kSelected;
++    const int* neighbors = adjacency.get() + offsets[vertex];
++    for (int i = 0; i < degree[vertex]; ++i) {
++      colors[neighbors[i]] = kExcluded;
++    }
++  }
++  const int independent_set_size = ordering->size();
++  for (const int vertex : vertex_queue) {
++    if (colors[vertex] == kExcluded) {
++      ordering->push_back(parameter_blocks[vertex]);
++    }
++  }
++  CHECK_EQ(ordering->size(), num_vertices);
+   event_logger.AddEvent("StableIndependentSet");
+
+-  // Add the excluded blocks to back of the ordering vector.
+-  for (auto* parameter_block : parameter_blocks) {
+-    if (parameter_block->IsConstant()) {
+-      ordering->push_back(parameter_block);
++  for (int i = 0; i < num_blocks; ++i) {
++    if (colors[i] == kConstant) {
++      ordering->push_back(parameter_blocks[i]);
+     }
+   }
+   event_logger.AddEvent("ConstantParameterBlocks");
+--- a/internal/ceres/program.cc
++++ b/internal/ceres/program.cc
+@@ -412,20 +412,45 @@
+
+ bool Program::IsParameterBlockSetIndependent(
+     const std::set<double*>& independent_set) const {
+-  // Loop over each residual block and ensure that no two parameter
+-  // blocks in the same residual block are part of
+-  // parameter_block_ptrs as that would violate the assumption that it
+-  // is an independent set in the Hessian matrix.
++  if (independent_set.empty()) {
++    return true;
++  }
++
++  // Cache each indexed block's membership after its first use. Residuals can
++  // also reference fixed blocks outside the reduced program, and Program
++  // copies can have stale indices. Use pointer membership in those cases.
++  enum Membership : unsigned char { kUnknown, kOutside, kInside };
++  const int num_program_blocks = NumParameterBlocks();
++  std::vector<Membership> membership(num_program_blocks, kUnknown);
++  const auto is_member = [&](ParameterBlock* block) {
++    const int index = block->index();
++    if (index < 0 || index >= num_program_blocks ||
++        parameter_blocks_[index] != block) {
++      return independent_set.count(block->mutable_user_state()) != 0;
++    }
++
++    auto& cached = membership[index];
++    if (cached == kUnknown) {
++      cached = independent_set.count(block->mutable_user_state()) != 0
++                   ? kInside
++                   : kOutside;
++    }
++    return cached == kInside;
++  };
++
+   for (const ResidualBlock* residual_block : residual_blocks_) {
++    const int num_parameter_blocks = residual_block->NumParameterBlocks();
++    if (num_parameter_blocks < 2) {
++      continue;
++    }
+     ParameterBlock* const* parameter_blocks =
+         residual_block->parameter_blocks();
+-    const int num_parameter_blocks = residual_block->NumParameterBlocks();
+     int count = 0;
+     for (int i = 0; i < num_parameter_blocks; ++i) {
+-      count += independent_set.count(parameter_blocks[i]->mutable_user_state());
+-    }
+-    if (count > 1) {
+-      return false;
++      count += is_member(parameter_blocks[i]);
++      if (count > 1) {
++        return false;
++      }
+     }
+   }
+   return true;
+--- a/internal/ceres/schur_complement_solver.cc
++++ b/internal/ceres/schur_complement_solver.cc
+@@ -31,9 +31,9 @@
+ #include "ceres/schur_complement_solver.h"
+
+ #include <algorithm>
++#include <cstdint>
+ #include <ctime>
+ #include <memory>
+-#include <set>
+ #include <utility>
+ #include <vector>
+
+@@ -227,57 +227,123 @@
+   const int num_row_blocks = bs->rows.size();
+
+   blocks_ = Tail(bs->cols, num_col_blocks - num_eliminate_blocks);
+-
+-  std::set<std::pair<int, int>> block_pairs;
+-  for (int i = 0; i < blocks_.size(); ++i) {
+-    block_pairs.emplace(i, i);
+-  }
+-
++  const int num_f_blocks = blocks_.size();
++
++  constexpr size_t kBitsPerWord = 64;
++  constexpr size_t kMaxPatternWords = (8 * 1024 * 1024) / sizeof(uint64_t);
++  const size_t words_per_row = (num_f_blocks + kBitsPerWord - 1) / kBitsPerWord;
++  const bool use_bit_pattern =
++      words_per_row == 0 || kMaxPatternWords / words_per_row >= num_f_blocks;
++  std::vector<uint64_t> bit_pattern;
++  std::vector<uint64_t> clique_mask;
++  std::vector<size_t> touched_words;
++  // On large complements, store only the higher-numbered neighbors in each
++  // clique. Each row collects its union with a linear-size stamp array.
++  std::vector<std::vector<std::pair<size_t, size_t>>> row_clique_ranges;
++  std::vector<int> clique_blocks;
++  if (use_bit_pattern) {
++    bit_pattern.resize(num_f_blocks * words_per_row);
++    clique_mask.resize(words_per_row);
++  } else {
++    row_clique_ranges.resize(num_f_blocks);
++  }
++
++  std::vector<int> seen(num_f_blocks, -1);
++  std::vector<int> f_blocks;
++  bool f_only = false;
+   int r = 0;
+   while (r < num_row_blocks) {
+-    int e_block_id = bs->rows[r].cells.front().block_id;
+-    if (e_block_id >= num_eliminate_blocks) {
+-      break;
+-    }
+-    std::vector<int> f_blocks;
+-
+-    // Add to the chunk until the first block in the row is
+-    // different than the one in the first row for the chunk.
+-    for (; r < num_row_blocks; ++r) {
+-      const CompressedRow& row = bs->rows[r];
+-      if (row.cells.front().block_id != e_block_id) {
+-        break;
+-      }
+-
+-      // Iterate over the blocks in the row, ignoring the first
+-      // block since it is the one to be eliminated.
+-      for (int c = 1; c < row.cells.size(); ++c) {
+-        const Cell& cell = row.cells[c];
+-        f_blocks.push_back(cell.block_id - num_eliminate_blocks);
+-      }
+-    }
+-
+-    sort(f_blocks.begin(), f_blocks.end());
+-    f_blocks.erase(unique(f_blocks.begin(), f_blocks.end()), f_blocks.end());
+-    for (int i = 0; i < f_blocks.size(); ++i) {
+-      for (int j = i + 1; j < f_blocks.size(); ++j) {
+-        block_pairs.emplace(f_blocks[i], f_blocks[j]);
+-      }
+-    }
+-  }
+-
+-  // Remaining rows do not contribute to the chunks and directly go
+-  // into the schur complement via an outer product.
+-  for (; r < num_row_blocks; ++r) {
+-    const CompressedRow& row = bs->rows[r];
+-    CHECK_GE(row.cells.front().block_id, num_eliminate_blocks);
+-    for (int i = 0; i < row.cells.size(); ++i) {
+-      int r_block1_id = row.cells[i].block_id - num_eliminate_blocks;
+-      for (const auto& cell : row.cells) {
+-        int r_block2_id = cell.block_id - num_eliminate_blocks;
+-        if (r_block1_id <= r_block2_id) {
+-          block_pairs.emplace(r_block1_id, r_block2_id);
+-        }
++    const int chunk_start = r;
++    const int first_block = bs->rows[r].cells.front().block_id;
++    const bool eliminates = first_block < num_eliminate_blocks;
++    if (!eliminates) {
++      f_only = true;
++    } else {
++      CHECK(!f_only);
++    }
++
++    // A chunk couples all F blocks touched by its eliminated block. Each
++    // remaining row contributes its own outer product.
++    f_blocks.clear();
++    do {
++      const auto& cells = bs->rows[r].cells;
++      for (size_t c = eliminates ? 1 : 0; c < cells.size(); ++c) {
++        const int f_block = cells[c].block_id - num_eliminate_blocks;
++        if (seen[f_block] != chunk_start) {
++          seen[f_block] = chunk_start;
++          f_blocks.push_back(f_block);
++        }
++      }
++      ++r;
++    } while (eliminates && r < num_row_blocks &&
++             bs->rows[r].cells.front().block_id == first_block);
++
++    if (f_blocks.size() < 2) {
++      continue;
++    }
++
++    if (use_bit_pattern) {
++      for (const int block : f_blocks) {
++        const size_t word = block / kBitsPerWord;
++        if (clique_mask[word] == 0) {
++          touched_words.push_back(word);
++        }
++        clique_mask[word] |= uint64_t{1} << (block % kBitsPerWord);
++      }
++      for (const int block : f_blocks) {
++        uint64_t* pattern_row = bit_pattern.data() + block * words_per_row;
++        for (const size_t word : touched_words) {
++          pattern_row[word] |= clique_mask[word];
++        }
++      }
++      for (const size_t word : touched_words) {
++        clique_mask[word] = 0;
++      }
++      touched_words.clear();
++    } else {
++      std::sort(f_blocks.begin(), f_blocks.end());
++      const size_t begin = clique_blocks.size();
++      clique_blocks.insert(clique_blocks.end(), f_blocks.begin(), f_blocks.end());
++      const size_t end = clique_blocks.size();
++      for (size_t i = 0; i + 1 < f_blocks.size(); ++i) {
++        row_clique_ranges[f_blocks[i]].emplace_back(begin + i + 1, end);
++      }
++    }
++  }
++
++  std::vector<std::pair<int, int>> block_pairs;
++  block_pairs.reserve(num_f_blocks);
++  std::fill(seen.begin(), seen.end(), -1);
++  for (int row = 0; row < num_f_blocks; ++row) {
++    block_pairs.emplace_back(row, row);
++    if (use_bit_pattern) {
++      const uint64_t* pattern_row = bit_pattern.data() + row * words_per_row;
++      const size_t first_word = row / kBitsPerWord;
++      for (size_t word = first_word; word < words_per_row; ++word) {
++        uint64_t bits = pattern_row[word];
++        if (word == first_word) {
++          bits &= ~uint64_t{1} << (row % kBitsPerWord);
++        }
++        for (int col = word * kBitsPerWord; bits != 0; ++col, bits >>= 1) {
++          if (bits & 1) {
++            block_pairs.emplace_back(row, col);
++          }
++        }
++      }
++    } else {
++      f_blocks.clear();
++      for (const auto& [begin, end] : row_clique_ranges[row]) {
++        for (size_t i = begin; i < end; ++i) {
++          const int col = clique_blocks[i];
++          if (seen[col] != row) {
++            seen[col] = row;
++            f_blocks.push_back(col);
++          }
++        }
++      }
++      std::sort(f_blocks.begin(), f_blocks.end());
++      for (const int col : f_blocks) {
++        block_pairs.emplace_back(row, col);
+       }
+     }
+   }
+--- a/internal/ceres/schur_eliminator.h
++++ b/internal/ceres/schur_eliminator.h
+@@ -31,7 +31,6 @@
+ #ifndef CERES_INTERNAL_SCHUR_ELIMINATOR_H_
+ #define CERES_INTERNAL_SCHUR_ELIMINATOR_H_
+
+-#include <map>
+ #include <memory>
+ #include <mutex>
+ #include <vector>
+@@ -227,7 +226,11 @@
+ class CERES_NO_EXPORT SchurEliminator final : public SchurEliminatorBase {
+  public:
+   explicit SchurEliminator(const LinearSolver::Options& options)
+-      : num_threads_(options.num_threads), context_(options.context) {
++      : num_threads_(options.num_threads),
++        context_(options.context),
++        use_accelerate_sparse_schur_(
++            options.type == SPARSE_SCHUR &&
++            options.sparse_linear_algebra_library_type == ACCELERATE_SPARSE) {
+     CHECK(context_ != nullptr);
+   }
+
+@@ -248,6 +251,9 @@
+                       double* y) final;
+
+  private:
++  static constexpr bool kMixedFBlocks =
++      kRowBlockSize == 2 && kEBlockSize == 3 && kFBlockSize == Eigen::Dynamic;
++
+   // Chunk objects store combinatorial information needed to
+   // efficiently eliminate a whole chunk out of the least squares
+   // problem. Consider the first chunk in the example matrix above.
+@@ -258,30 +264,35 @@
+   // One of the intermediate quantities that needs to be calculated is
+   // for each row the product of the y block transposed with the
+   // non-zero z block, and the sum of these blocks across rows. A
+-  // temporary array "buffer_" is used for computing and storing them
+-  // and the buffer_layout maps the indices of the z-blocks to
+-  // position in the buffer_ array.  The size of the chunk is the
+-  // number of row blocks/residual blocks for the particular y block
+-  // being considered.
++  // temporary array "buffer_" is used for computing and storing them.
++  // Each chunk retains its offsets in observation order for E'F and
++  // its distinct F blocks in ascending block order for F'E(E'E)^-1 E'F.
+   //
+   // For the example chunk shown above,
+   //
+   // size = 2
+   //
+-  // The entries of buffer_layout will be filled in the following order.
++  // The positions in buffer_ are assigned on the first observation.
+   //
+   // buffer_layout[z1] = 0
+   // buffer_layout[z5] = y1 * z1
+   // buffer_layout[z2] = y1 * z1 + y1 * z5
+-  using BufferLayoutType = std::map<int, int>;
++  struct ChunkFBlock {
++    int id;
++    int offset;
++    int size;
++  };
+   struct Chunk {
+-    explicit Chunk(int start) : size(0), start(start) {}
+-    int size;
+     int start;
+-    BufferLayoutType buffer_layout;
++    int f_block_begin;
++    int row_offset_begin;
++    int size = 0;
++    int buffer_size = 0;
++    int f_block_end = 0;
+   };
+
+   void ChunkDiagonalBlockAndGradient(
++      double* local_lhs,
+       const Chunk& chunk,
+       const BlockSparseMatrixData& A,
+       const double* b,
+@@ -299,14 +310,26 @@
+                  double* rhs);
+
+   void ChunkOuterProduct(int thread_id,
+-                         const CompressedRowBlockStructure* bs,
++                         double* local_lhs,
+                          const Matrix& inverse_eet,
+                          const double* buffer,
+-                         const BufferLayoutType& buffer_layout,
++                         const Chunk& chunk,
+                          BlockRandomAccessMatrix* lhs);
+-  void EBlockRowOuterProduct(const BlockSparseMatrixData& A,
+-                             int row_block_index,
+-                             BlockRandomAccessMatrix* lhs);
++  void EBlockRowOuterProduct(double* local_lhs,
++                            const BlockSparseMatrixData& A,
++                            int row_block_index,
++                            BlockRandomAccessMatrix* lhs);
++
++  template <bool kTransposeA, int kInner, int kOperation>
++  void UpdateLhsBlock(int block1,
++                      int block2,
++                      int size1,
++                      int size2,
++                      int inner,
++                      const double* a,
++                      const double* b,
++                      double* local_lhs,
++                      BlockRandomAccessMatrix* lhs);
+
+   void NoEBlockRowsUpdate(const BlockSparseMatrixData& A,
+                           const double* b,
+@@ -320,6 +343,7 @@
+
+   int num_threads_;
+   ContextImpl* context_;
++  const bool use_accelerate_sparse_schur_;
+   int num_eliminate_blocks_;
+   bool assume_full_rank_ete_;
+
+@@ -333,6 +357,8 @@
+   // Combinatorial structure of the chunks in A. For more information
+   // see the documentation of the Chunk object above.
+   std::vector<Chunk> chunks_;
++  std::vector<ChunkFBlock> chunk_f_blocks_;
++  std::vector<int> row_f_buffer_offsets_;
+
+   // TODO(sameeragarwal): The following two arrays contain per-thread
+   // storage. They should be refactored into a per thread struct.
+@@ -357,8 +383,34 @@
+   int uneliminated_row_begins_;
+
+   // Locks for the blocks in the right hand side of the reduced linear
+-  // system.
++  // system (used only when thread-local rhs buffers exceed memory bounds).
+   std::vector<std::mutex*> rhs_locks_;
++
++  int lhs_num_rows_ = 0;
++  int thread_rhs_stride_ = 0;
++  std::unique_ptr<double[]> thread_rhs_;
++
++  struct HotCellDesc {
++    int block1;
++    int block2;
++    int size1;
++    int size2;
++    int offset;
++  };
++  void InitSparseHotCells(const CompressedRowBlockStructure& bs);
++  int FindHotCell(int block1, int block2) const;
++
++  int num_hot_blocks_ = 0;
++  std::vector<int> block_to_hot_;
++  std::vector<int> hot_blocks_;
++  std::vector<int> hot_block_sizes_;
++  std::vector<HotCellDesc> hot_cells_;
++  std::vector<int> hot_pair_to_cell_;
++  int sparse_hot_stride_ = 0;
++  std::vector<int> sparse_hot_pair_to_cell_;
++  std::vector<int> chunk_partitions_;
++  int thread_hot_stride_ = 0;
++  std::unique_ptr<double[]> thread_hot_lhs_;
+ };
+
+ // SchurEliminatorForOneFBlock specializes the SchurEliminatorBase interface for
+--- a/internal/ceres/schur_eliminator_impl.h
++++ b/internal/ceres/schur_eliminator_impl.h
+@@ -51,7 +51,9 @@
+ // clang-format on
+
+ #include <algorithm>
+-#include <map>
++#include <cstdint>
++#include <limits>
++#include <utility>
+
+ #include "Eigen/Dense"
+ #include "ceres/block_random_access_matrix.h"
+@@ -60,7 +62,6 @@
+ #include "ceres/internal/eigen.h"
+ #include "ceres/internal/fixed_array.h"
+ #include "ceres/invert_psd_matrix.h"
+-#include "ceres/map_util.h"
+ #include "ceres/parallel_for.h"
+ #include "ceres/schur_eliminator.h"
+ #include "ceres/scoped_thread_token.h"
+@@ -90,16 +91,21 @@
+
+   const int num_col_blocks = bs->cols.size();
+   const int num_row_blocks = bs->rows.size();
++  const int num_f_blocks = num_col_blocks - num_eliminate_blocks_;
+
+   buffer_size_ = 1;
+   chunks_.clear();
+-  lhs_row_layout_.clear();
++  chunks_.reserve(num_eliminate_blocks_);
++  chunk_f_blocks_.clear();
++  row_f_buffer_offsets_.clear();
++  if (num_f_blocks != 0) {
++    chunk_f_blocks_.reserve(num_row_blocks);
++    row_f_buffer_offsets_.reserve(num_row_blocks);
++  }
++  std::vector<int> f_offsets(num_f_blocks, -1);
+
+   int lhs_num_rows = 0;
+-  // Add a map object for each block in the reduced linear system
+-  // and build the row/column block structure of the reduced linear
+-  // system.
+-  lhs_row_layout_.resize(num_col_blocks - num_eliminate_blocks_);
++  lhs_row_layout_.resize(num_f_blocks);
+   for (int i = num_eliminate_blocks_; i < num_col_blocks; ++i) {
+     lhs_row_layout_[i - num_eliminate_blocks_] = lhs_num_rows;
+     lhs_num_rows += bs->cols[i].size;
+@@ -124,9 +130,10 @@
+       break;
+     }
+
+-    chunks_.push_back(Chunk(r));
++    chunks_.push_back({r,
++                       static_cast<int>(chunk_f_blocks_.size()),
++                       static_cast<int>(row_f_buffer_offsets_.size())});
+     Chunk& chunk = chunks_.back();
+-    int buffer_size = 0;
+     const int e_block_size = bs->cols[chunk_block_id].size;
+
+     // Add to the chunk until the first block in the row is
+@@ -140,23 +147,35 @@
+       // Iterate over the blocks in the row, ignoring the first
+       // block since it is the one to be eliminated.
+       for (int c = 1; c < row.cells.size(); ++c) {
+-        const Cell& cell = row.cells[c];
+-        if (InsertIfNotPresent(
+-                &(chunk.buffer_layout), cell.block_id, buffer_size)) {
+-          buffer_size += e_block_size * bs->cols[cell.block_id].size;
++        const int block_id = row.cells[c].block_id;
++        const int f_id = block_id - num_eliminate_blocks_;
++        int& offset = f_offsets[f_id];
++        if (offset == -1) {
++          const int size = bs->cols[block_id].size;
++          offset = chunk.buffer_size;
++          chunk_f_blocks_.push_back({f_id, offset, size});
++          chunk.buffer_size += e_block_size * size;
+         }
+-      }
+-
+-      buffer_size_ = std::max(buffer_size, buffer_size_);
++        row_f_buffer_offsets_.push_back(offset);
++      }
++
+       ++chunk.size;
+     }
+
+     CHECK_GT(chunk.size, 0);  // This check will need to be resolved.
++    const auto begin = chunk_f_blocks_.begin() + chunk.f_block_begin;
++    const auto end = chunk_f_blocks_.end();
++    std::sort(begin, end, [](const ChunkFBlock& a, const ChunkFBlock& b) {
++      return a.id < b.id;
++    });
++    for (auto it = begin; it != end; ++it) {
++      f_offsets[it->id] = -1;
++    }
++    chunk.f_block_end = chunk_f_blocks_.size();
++    buffer_size_ = std::max(chunk.buffer_size, buffer_size_);
+     r += chunk.size;
+   }
+-  const Chunk& chunk = chunks_.back();
+-
+-  uneliminated_row_begins_ = chunk.start + chunk.size;
++  uneliminated_row_begins_ = r;
+
+   buffer_ = std::make_unique<double[]>(buffer_size_ * num_threads_);
+
+@@ -167,10 +186,221 @@
+       std::make_unique<double[]>(buffer_size_ * num_threads_);
+
+   STLDeleteElements(&rhs_locks_);
+-  rhs_locks_.resize(num_col_blocks - num_eliminate_blocks_);
+-  for (int i = 0; i < num_col_blocks - num_eliminate_blocks_; ++i) {
+-    rhs_locks_[i] = new std::mutex;
+-  }
++  rhs_locks_.clear();
++
++  lhs_num_rows_ = lhs_num_rows;
++  // Pad per-thread stride to 8 doubles (64 bytes) to prevent false sharing.
++  thread_rhs_stride_ = ((lhs_num_rows_ + 7) / 8) * 8;
++  const size_t rhs_bytes =
++      static_cast<size_t>(num_threads_) *
++      static_cast<size_t>(thread_rhs_stride_) * sizeof(double);
++  if (num_threads_ > 1 && lhs_num_rows_ > 0 && rhs_bytes <= (32u << 20)) {
++    thread_rhs_ = std::make_unique<double[]>(
++        static_cast<size_t>(num_threads_) *
++        static_cast<size_t>(thread_rhs_stride_));
++  } else {
++    thread_rhs_.reset();
++    rhs_locks_.resize(num_f_blocks);
++    for (int i = 0; i < num_f_blocks; ++i) {
++      rhs_locks_[i] = new std::mutex;
++    }
++  }
++
++  num_hot_blocks_ = 0;
++  block_to_hot_.assign(num_f_blocks, -1);
++  hot_blocks_.clear();
++  hot_block_sizes_.clear();
++  hot_cells_.clear();
++  hot_pair_to_cell_.clear();
++  sparse_hot_stride_ = 0;
++  sparse_hot_pair_to_cell_.clear();
++  chunk_partitions_.clear();
++  thread_hot_stride_ = 0;
++  thread_hot_lhs_.reset();
++
++  if (use_accelerate_sparse_schur_ && num_threads_ > 1 && num_f_blocks > 1 &&
++      num_f_blocks <= 1024 && chunks_.size() >= 256) {
++    InitSparseHotCells(*bs);
++    return;
++  }
++
++  if (num_threads_ > 1 && num_f_blocks > 0 && !chunks_.empty()) {
++    std::vector<int> chunk_hits(num_f_blocks, 0);
++    for (const ChunkFBlock& block : chunk_f_blocks_) {
++      ++chunk_hits[block.id];
++    }
++    const int threshold = std::max(64, static_cast<int>(chunks_.size()) / 32);
++    std::vector<std::pair<int, int>> candidates;
++    for (int f = 0; f < num_f_blocks; ++f) {
++      if (chunk_hits[f] >= threshold) {
++        candidates.push_back({chunk_hits[f], f});
++      }
++    }
++    std::sort(candidates.begin(), candidates.end(),
++              [](const auto& a, const auto& b) { return a.first > b.first; });
++    const int max_hot = std::min<int>(static_cast<int>(candidates.size()), 32);
++    if (max_hot > 0) {
++      std::vector<int> selected_blocks;
++      selected_blocks.reserve(max_hot);
++      for (int h = 0; h < max_hot; ++h) {
++        selected_blocks.push_back(candidates[h].second);
++      }
++      // Keep ascending block ID order so hot_blocks_[i] <= hot_blocks_[j]
++      // whenever i <= j, matching upper-triangular (block1 <= block2) lookups.
++      std::sort(selected_blocks.begin(), selected_blocks.end());
++      num_hot_blocks_ = max_hot;
++      hot_blocks_.reserve(max_hot);
++      hot_block_sizes_.reserve(max_hot);
++      for (int h = 0; h < max_hot; ++h) {
++        const int f = selected_blocks[h];
++        block_to_hot_[f] = h;
++        hot_blocks_.push_back(f);
++        hot_block_sizes_.push_back(bs->cols[f + num_eliminate_blocks_].size);
++      }
++      hot_pair_to_cell_.assign(max_hot * max_hot, -1);
++      int offset = 0;
++      for (int i = 0; i < max_hot; ++i) {
++        for (int j = i; j < max_hot; ++j) {
++          const int b1 = hot_blocks_[i];
++          const int b2 = hot_blocks_[j];
++          const int s1 = hot_block_sizes_[i];
++          const int s2 = hot_block_sizes_[j];
++          const int cell_idx = static_cast<int>(hot_cells_.size());
++          hot_cells_.push_back({b1, b2, s1, s2, offset});
++          hot_pair_to_cell_[i * max_hot + j] = cell_idx;
++          hot_pair_to_cell_[j * max_hot + i] = cell_idx;
++          offset += s1 * s2;
++        }
++      }
++      const int stride = ((offset + 7) / 8) * 8;
++      const size_t hot_bytes =
++          static_cast<size_t>(stride) * static_cast<size_t>(num_threads_) *
++          sizeof(double);
++      if (hot_bytes <= (4u << 20)) {
++        thread_hot_stride_ = stride;
++        thread_hot_lhs_ = std::make_unique<double[]>(
++            static_cast<size_t>(num_threads_) * static_cast<size_t>(stride));
++      } else {
++        num_hot_blocks_ = 0;
++        block_to_hot_.assign(num_f_blocks, -1);
++        hot_blocks_.clear();
++        hot_block_sizes_.clear();
++        hot_cells_.clear();
++        hot_pair_to_cell_.clear();
++      }
++    }
++  }
++}
++
++template <int kRowBlockSize, int kEBlockSize, int kFBlockSize>
++void SchurEliminator<kRowBlockSize, kEBlockSize, kFBlockSize>::
++    InitSparseHotCells(const CompressedRowBlockStructure& bs) {
++  const int num_f_blocks = lhs_row_layout_.size();
++  const int num_chunks = chunks_.size();
++  const int sample_stride = std::max(8, num_chunks / 16384);
++  std::vector<int> diagonal_hits(num_f_blocks, 0);
++  std::vector<int> pair_hits(num_f_blocks * num_f_blocks, 0);
++  std::vector<int64_t> cumulative_cost;
++  cumulative_cost.reserve(num_chunks);
++  int64_t cost = 0;
++  for (int i = 0; i < num_chunks; ++i) {
++    const Chunk& chunk = chunks_[i];
++    const int64_t size = chunk.f_block_end - chunk.f_block_begin;
++    cost += chunk.size + size * (size + 1) / 2;
++    cumulative_cost.push_back(cost);
++    const bool sample = i % sample_stride == 0;
++    for (int a = chunk.f_block_begin; a < chunk.f_block_end; ++a) {
++      const int block1 = chunk_f_blocks_[a].id;
++      ++diagonal_hits[block1];
++      if (sample) {
++        int* hits = pair_hits.data() + block1 * num_f_blocks;
++        for (int b = a + 1; b < chunk.f_block_end; ++b) {
++          ++hits[chunk_f_blocks_[b].id];
++        }
++      }
++    }
++  }
++
++  // Stable logical partitions keep the order of local sums independent of
++  // which worker runs each partition.
++  const int64_t divisor = 1 + cost / (std::numeric_limits<int>::max() / 2);
++  chunk_partitions_ = PartitionRangeForParallelFor(
++      0,
++      num_chunks,
++      num_threads_,
++      cumulative_cost.data(),
++      [divisor](int64_t count) { return static_cast<int>(count / divisor); });
++  const int num_partitions = chunk_partitions_.size() - 1;
++  constexpr size_t kMaxLocalLhsBytes = 8u << 20;
++  const size_t doubles_per_partition =
++      kMaxLocalLhsBytes / (sizeof(double) * num_partitions);
++  sparse_hot_stride_ = num_f_blocks;
++  sparse_hot_pair_to_cell_.assign(num_f_blocks * num_f_blocks, -1);
++
++  int offset = 0;
++  auto add_cell = [&](int block1, int block2) {
++    const int size1 = bs.cols[block1 + num_eliminate_blocks_].size;
++    const int size2 = bs.cols[block2 + num_eliminate_blocks_].size;
++    const size_t next = offset + static_cast<size_t>(size1) * size2;
++    if (next + 15 > doubles_per_partition) {
++      return;
++    }
++    sparse_hot_pair_to_cell_[block1 * num_f_blocks + block2] = hot_cells_.size();
++    hot_cells_.push_back({block1, block2, size1, size2, offset});
++    offset = next;
++  };
++
++  // Every observation can update a camera diagonal. Off-diagonal updates
++  // occur only when both cameras see the same point. Sample those pairs
++  // directly to avoid selecting a square of individually busy cameras.
++  std::vector<std::pair<int, int>> candidates;
++  const int min_diagonal_hits = std::max(64, 4 * num_threads_);
++  for (int block = 0; block < num_f_blocks; ++block) {
++    if (diagonal_hits[block] >= min_diagonal_hits) {
++      candidates.emplace_back(-diagonal_hits[block], block);
++    }
++  }
++  std::sort(candidates.begin(), candidates.end());
++  for (const auto& candidate : candidates) {
++    add_cell(candidate.second, candidate.second);
++  }
++
++  candidates.clear();
++  const int min_pair_hits = std::max(2, min_diagonal_hits / sample_stride);
++  for (int pair = 0; pair < pair_hits.size(); ++pair) {
++    if (pair_hits[pair] >= min_pair_hits) {
++      candidates.emplace_back(-pair_hits[pair], pair);
++    }
++  }
++  std::sort(candidates.begin(), candidates.end());
++  for (const auto& candidate : candidates) {
++    add_cell(candidate.second / num_f_blocks, candidate.second % num_f_blocks);
++  }
++
++  if (offset != 0) {
++    // Separate writable ranges by a cache line even if the allocation is
++    // not cache-line aligned.
++    thread_hot_stride_ = ((offset + 15) / 8) * 8;
++    thread_hot_lhs_ = std::make_unique<double[]>(
++        static_cast<size_t>(num_partitions) * thread_hot_stride_);
++  }
++}
++
++template <int kRowBlockSize, int kEBlockSize, int kFBlockSize>
++int SchurEliminator<kRowBlockSize, kEBlockSize, kFBlockSize>::FindHotCell(
++    int block1, int block2) const {
++  if (!thread_hot_lhs_) {
++    return -1;
++  }
++  if (sparse_hot_stride_ != 0) {
++    return sparse_hot_pair_to_cell_[block1 * sparse_hot_stride_ + block2];
++  }
++  const int hot1 = block_to_hot_[block1];
++  if (hot1 < 0) {
++    return -1;
++  }
++  const int hot2 = block_to_hot_[block2];
++  return hot2 >= 0 ? hot_pair_to_cell_[hot1 * num_hot_blocks_ + hot2] : -1;
+ }
+
+ template <int kRowBlockSize, int kEBlockSize, int kFBlockSize>
+@@ -180,10 +410,25 @@
+     const double* D,
+     BlockRandomAccessMatrix* lhs,
+     double* rhs) {
++  const int num_local_buffers = chunk_partitions_.empty()
++                                    ? num_threads_
++                                    : chunk_partitions_.size() - 1;
+   if (lhs->num_rows() > 0) {
+     lhs->SetZero();
+     if (rhs) {
+       VectorRef(rhs, lhs->num_rows()).setZero();
++      if (num_threads_ > 1 && thread_rhs_) {
++        std::fill_n(thread_rhs_.get(),
++                    static_cast<size_t>(num_local_buffers) *
++                        static_cast<size_t>(thread_rhs_stride_),
++                    0.0);
++      }
++    }
++    if (num_threads_ > 1 && thread_hot_lhs_) {
++      std::fill_n(thread_hot_lhs_.get(),
++                  static_cast<size_t>(num_local_buffers) *
++                      static_cast<size_t>(thread_hot_stride_),
++                  0.0);
+     }
+   }
+
+@@ -225,78 +470,131 @@
+   // z blocks that share a row block/residual term with the y
+   // block. EliminateRowOuterProduct does the corresponding operation
+   // for the lhs of the reduced linear system.
+-  ParallelFor(
+-      context_,
+-      0,
+-      int(chunks_.size()),
+-      num_threads_,
+-      [&](int thread_id, int i) {
+-        double* buffer = buffer_.get() + thread_id * buffer_size_;
+-        const Chunk& chunk = chunks_[i];
+-        const int e_block_id = bs->rows[chunk.start].cells.front().block_id;
+-        const int e_block_size = bs->cols[e_block_id].size;
+-
+-        VectorRef(buffer, buffer_size_).setZero();
+-
+-        typename EigenTypes<kEBlockSize, kEBlockSize>::Matrix ete(e_block_size,
+-                                                                  e_block_size);
+-
+-        if (D != nullptr) {
+-          const typename EigenTypes<kEBlockSize>::ConstVectorRef diag(
+-              D + bs->cols[e_block_id].position, e_block_size);
+-          ete = diag.array().square().matrix().asDiagonal();
+-        } else {
+-          ete.setZero();
++  const auto eliminate_chunk = [&](int thread_id, int local_buffer_id, int i) {
++    double* buffer = buffer_.get() + thread_id * buffer_size_;
++    double* local_lhs = thread_hot_lhs_
++                            ? thread_hot_lhs_.get() +
++                                  static_cast<size_t>(local_buffer_id) *
++                                      thread_hot_stride_
++                            : nullptr;
++    const Chunk& chunk = chunks_[i];
++    const int e_block_id = bs->rows[chunk.start].cells.front().block_id;
++    const int e_block_size = bs->cols[e_block_id].size;
++
++    VectorRef(buffer, chunk.buffer_size).setZero();
++
++    typename EigenTypes<kEBlockSize, kEBlockSize>::Matrix ete(e_block_size,
++                                                            e_block_size);
++
++    if (D != nullptr) {
++      const typename EigenTypes<kEBlockSize>::ConstVectorRef diag(
++          D + bs->cols[e_block_id].position, e_block_size);
++      ete = diag.array().square().matrix().asDiagonal();
++    } else {
++      ete.setZero();
++    }
++
++    FixedArray<double, 8> g(e_block_size);
++    typename EigenTypes<kEBlockSize>::VectorRef gref(g.data(), e_block_size);
++    gref.setZero();
++
++    // We are going to be computing
++    //
++    //   S += F'F - F'E(E'E)^{-1}E'F
++    //
++    // for each Chunk. The computation is broken down into a number of
++    // function calls as below.
++
++    // Compute the outer product of the e_blocks with themselves (ete
++    // = E'E). Compute the product of the e_blocks with the
++    // corresponding f_blocks (buffer = E'F), the gradient of the terms
++    // in this chunk (g) and add the outer product of the f_blocks to
++    // Schur complement (S += F'F).
++    ChunkDiagonalBlockAndGradient(
++        local_lhs, chunk, A, b, chunk.start, &ete, g.data(), buffer, lhs);
++
++    // Normally one wouldn't compute the inverse explicitly, but
++    // e_block_size will typically be a small number like 3, in
++    // which case its much faster to compute the inverse once and
++    // use it to multiply other matrices/vectors instead of doing a
++    // Solve call over and over again.
++    typename EigenTypes<kEBlockSize, kEBlockSize>::Matrix inverse_ete =
++        InvertPSDMatrix<kEBlockSize>(assume_full_rank_ete_, ete);
++
++    // For the current chunk compute and update the rhs of the reduced
++    // linear system.
++    //
++    //   rhs = F'b - F'E(E'E)^(-1) E'b
++
++    if (rhs) {
++      FixedArray<double, 8> inverse_ete_g(e_block_size);
++      MatrixVectorMultiply<kEBlockSize, kEBlockSize, 0>(
++          inverse_ete.data(),
++          e_block_size,
++          e_block_size,
++          g.data(),
++          inverse_ete_g.data());
++      double* rhs_target = thread_rhs_
++                               ? thread_rhs_.get() +
++                                     static_cast<size_t>(local_buffer_id) *
++                                         thread_rhs_stride_
++                               : rhs;
++      UpdateRhs(chunk, A, b, chunk.start, inverse_ete_g.data(), rhs_target);
++    }
++
++    // S -= F'E(E'E)^{-1}E'F
++    ChunkOuterProduct(thread_id, local_lhs, inverse_ete, buffer, chunk, lhs);
++  };
++  if (chunk_partitions_.empty()) {
++    ParallelFor(context_,
++                0,
++                int(chunks_.size()),
++                num_threads_,
++                [&](int thread_id, int i) {
++                  eliminate_chunk(thread_id, thread_id, i);
++                });
++  } else {
++    ParallelFor(context_,
++                0,
++                num_local_buffers,
++                num_threads_,
++                [&](int thread_id, int partition) {
++                  const int end = chunk_partitions_[partition + 1];
++                  for (int i = chunk_partitions_[partition]; i < end; ++i) {
++                    eliminate_chunk(thread_id, partition, i);
++                  }
++                });
++  }
++
++  if (num_threads_ > 1) {
++    if (rhs && thread_rhs_) {
++      VectorRef dst(rhs, lhs_num_rows_);
++      for (int t = 0; t < num_local_buffers; ++t) {
++        dst += ConstVectorRef(
++            thread_rhs_.get() +
++                static_cast<size_t>(t) * static_cast<size_t>(thread_rhs_stride_),
++            lhs_num_rows_);
++      }
++    }
++    if (thread_hot_lhs_) {
++      for (const HotCellDesc& hc : hot_cells_) {
++        int r, c, row_stride, col_stride;
++        CellInfo* cell_info =
++            lhs->GetCell(hc.block1, hc.block2, &r, &c, &row_stride, &col_stride);
++        if (cell_info == nullptr) continue;
++        MatrixRef dst(cell_info->values, row_stride, col_stride);
++        for (int t = 0; t < num_local_buffers; ++t) {
++          ConstMatrixRef src(
++              thread_hot_lhs_.get() +
++                  static_cast<size_t>(t) * static_cast<size_t>(thread_hot_stride_) +
++                  hc.offset,
++              hc.size1,
++              hc.size2);
++          dst.block(r, c, hc.size1, hc.size2) += src;
+         }
+-
+-        FixedArray<double, 8> g(e_block_size);
+-        typename EigenTypes<kEBlockSize>::VectorRef gref(g.data(),
+-                                                         e_block_size);
+-        gref.setZero();
+-
+-        // We are going to be computing
+-        //
+-        //   S += F'F - F'E(E'E)^{-1}E'F
+-        //
+-        // for each Chunk. The computation is broken down into a number of
+-        // function calls as below.
+-
+-        // Compute the outer product of the e_blocks with themselves (ete
+-        // = E'E). Compute the product of the e_blocks with the
+-        // corresponding f_blocks (buffer = E'F), the gradient of the terms
+-        // in this chunk (g) and add the outer product of the f_blocks to
+-        // Schur complement (S += F'F).
+-        ChunkDiagonalBlockAndGradient(
+-            chunk, A, b, chunk.start, &ete, g.data(), buffer, lhs);
+-
+-        // Normally one wouldn't compute the inverse explicitly, but
+-        // e_block_size will typically be a small number like 3, in
+-        // which case its much faster to compute the inverse once and
+-        // use it to multiply other matrices/vectors instead of doing a
+-        // Solve call over and over again.
+-        typename EigenTypes<kEBlockSize, kEBlockSize>::Matrix inverse_ete =
+-            InvertPSDMatrix<kEBlockSize>(assume_full_rank_ete_, ete);
+-
+-        // For the current chunk compute and update the rhs of the reduced
+-        // linear system.
+-        //
+-        //   rhs = F'b - F'E(E'E)^(-1) E'b
+-
+-        if (rhs) {
+-          FixedArray<double, 8> inverse_ete_g(e_block_size);
+-          MatrixVectorMultiply<kEBlockSize, kEBlockSize, 0>(
+-              inverse_ete.data(),
+-              e_block_size,
+-              e_block_size,
+-              g.data(),
+-              inverse_ete_g.data());
+-          UpdateRhs(chunk, A, b, chunk.start, inverse_ete_g.data(), rhs);
+-        }
+-
+-        // S -= F'E(E'E)^{-1}E'F
+-        ChunkOuterProduct(
+-            thread_id, bs, inverse_ete, buffer, chunk.buffer_layout, lhs);
+-      });
++      }
++    }
++  }
+
+   // For rows with no e_blocks, the Schur complement update reduces to
+   // S += F'F.
+@@ -348,7 +646,9 @@
+         const int r_block = f_block_id - num_eliminate_blocks_;
+
+         // clang-format off
+-        MatrixVectorMultiply<kRowBlockSize, kFBlockSize, -1>(
++        SchurMatrixVectorMultiply
++            <false, kMixedFBlocks, kRowBlockSize, kFBlockSize, -1>(
++            use_accelerate_sparse_schur_,
+             values + row.cells[c].position, row.block.size, f_block_size,
+             z + lhs_row_layout_[r_block],
+             sj.data());
+@@ -407,13 +707,26 @@
+       const int block_id = row.cells[c].block_id;
+       const int block_size = bs->cols[block_id].size;
+       const int block = block_id - num_eliminate_blocks_;
+-      auto lock = MakeConditionalLock(num_threads_, *rhs_locks_[block]);
+-      // clang-format off
+-      MatrixTransposeVectorMultiply<kRowBlockSize, kFBlockSize, 1>(
+-          values + row.cells[c].position,
+-          row.block.size, block_size,
+-          sj.data(), rhs + lhs_row_layout_[block]);
+-      // clang-format on
++      if (!thread_rhs_) {
++        auto lock = MakeConditionalLock(num_threads_, *rhs_locks_[block]);
++        // clang-format off
++        SchurMatrixVectorMultiply
++            <true, kMixedFBlocks, kRowBlockSize, kFBlockSize, 1>(
++            use_accelerate_sparse_schur_,
++            values + row.cells[c].position,
++            row.block.size, block_size,
++            sj.data(), rhs + lhs_row_layout_[block]);
++        // clang-format on
++      } else {
++        // clang-format off
++        SchurMatrixVectorMultiply
++            <true, kMixedFBlocks, kRowBlockSize, kFBlockSize, 1>(
++            use_accelerate_sparse_schur_,
++            values + row.cells[c].position,
++            row.block.size, block_size,
++            sj.data(), rhs + lhs_row_layout_[block]);
++        // clang-format on
++      }
+     }
+     b_pos += row.block.size;
+   }
+@@ -441,6 +754,7 @@
+ template <int kRowBlockSize, int kEBlockSize, int kFBlockSize>
+ void SchurEliminator<kRowBlockSize, kEBlockSize, kFBlockSize>::
+     ChunkDiagonalBlockAndGradient(
++        double* local_lhs,
+         const Chunk& chunk,
+         const BlockSparseMatrixData& A,
+         const double* b,
+@@ -454,6 +768,7 @@
+
+   int b_pos = bs->rows[row_block_counter].block.position;
+   const int e_block_size = ete->rows();
++  int row_offset_index = chunk.row_offset_begin;
+
+   // Iterate over the rows in this chunk, for each row, compute the
+   // contribution of its F blocks to the Schur complement, the
+@@ -463,7 +778,7 @@
+     const CompressedRow& row = bs->rows[row_block_counter + j];
+
+     if (row.cells.size() > 1) {
+-      EBlockRowOuterProduct(A, row_block_counter + j, lhs);
++      EBlockRowOuterProduct(local_lhs, A, row_block_counter + j, lhs);
+     }
+
+     // Extract the e_block, ETE += E_i' E_i
+@@ -491,10 +806,11 @@
+     for (int c = 1; c < row.cells.size(); ++c) {
+       const int f_block_id = row.cells[c].block_id;
+       const int f_block_size = bs->cols[f_block_id].size;
+-      double* buffer_ptr = buffer + FindOrDie(chunk.buffer_layout, f_block_id);
++      double* buffer_ptr = buffer + row_f_buffer_offsets_[row_offset_index++];
+       // clang-format off
+-      MatrixTransposeMatrixMultiply
+-          <kRowBlockSize, kEBlockSize, kRowBlockSize, kFBlockSize, 1>(
++      SchurMatrixMultiply
++          <true, kMixedFBlocks, kRowBlockSize, kEBlockSize,
++           kRowBlockSize, kFBlockSize, 1>(use_accelerate_sparse_schur_,
+           values + e_cell.position, row.block.size, e_block_size,
+           values + row.cells[c].position, row.block.size, f_block_size,
+           buffer_ptr, 0, 0, e_block_size, f_block_size);
+@@ -511,51 +827,42 @@
+ template <int kRowBlockSize, int kEBlockSize, int kFBlockSize>
+ void SchurEliminator<kRowBlockSize, kEBlockSize, kFBlockSize>::
+     ChunkOuterProduct(int thread_id,
+-                      const CompressedRowBlockStructure* bs,
++                      double* local_lhs,
+                       const Matrix& inverse_ete,
+                       const double* buffer,
+-                      const BufferLayoutType& buffer_layout,
++                      const Chunk& chunk,
+                       BlockRandomAccessMatrix* lhs) {
+   // This is the most computationally expensive part of this
+   // code. Profiling experiments reveal that the bottleneck is not the
+   // computation of the right-hand matrix product, but memory
+   // references to the left hand side.
+   const int e_block_size = inverse_ete.rows();
+-  auto it1 = buffer_layout.begin();
+-
+   double* b1_transpose_inverse_ete =
+       chunk_outer_product_buffer_.get() + thread_id * buffer_size_;
+
+   // S(i,j) -= bi' * ete^{-1} b_j
+-  for (; it1 != buffer_layout.end(); ++it1) {
+-    const int block1 = it1->first - num_eliminate_blocks_;
+-    const int block1_size = bs->cols[it1->first].size;
++  for (int i = chunk.f_block_begin; i < chunk.f_block_end; ++i) {
++    const ChunkFBlock& block1 = chunk_f_blocks_[i];
+     // clang-format off
+-    MatrixTransposeMatrixMultiply
+-        <kEBlockSize, kFBlockSize, kEBlockSize, kEBlockSize, 0>(
+-        buffer + it1->second, e_block_size, block1_size,
++    SchurMatrixMultiply
++        <true, kMixedFBlocks, kEBlockSize, kFBlockSize,
++         kEBlockSize, kEBlockSize, 0>(use_accelerate_sparse_schur_,
++        buffer + block1.offset, e_block_size, block1.size,
+         inverse_ete.data(), e_block_size, e_block_size,
+-        b1_transpose_inverse_ete, 0, 0, block1_size, e_block_size);
++        b1_transpose_inverse_ete, 0, 0, block1.size, e_block_size);
+     // clang-format on
+
+-    auto it2 = it1;
+-    for (; it2 != buffer_layout.end(); ++it2) {
+-      const int block2 = it2->first - num_eliminate_blocks_;
+-
+-      int r, c, row_stride, col_stride;
+-      CellInfo* cell_info =
+-          lhs->GetCell(block1, block2, &r, &c, &row_stride, &col_stride);
+-      if (cell_info != nullptr) {
+-        const int block2_size = bs->cols[it2->first].size;
+-        auto lock = MakeConditionalLock(num_threads_, cell_info->m);
+-        // clang-format off
+-        MatrixMatrixMultiply
+-            <kFBlockSize, kEBlockSize, kEBlockSize, kFBlockSize, -1>(
+-                b1_transpose_inverse_ete, block1_size, e_block_size,
+-                buffer  + it2->second, e_block_size, block2_size,
+-                cell_info->values, r, c, row_stride, col_stride);
+-        // clang-format on
+-      }
++    for (int j = i; j < chunk.f_block_end; ++j) {
++      const ChunkFBlock& block2 = chunk_f_blocks_[j];
++      UpdateLhsBlock<false, kEBlockSize, -1>(block1.id,
++                                            block2.id,
++                                            block1.size,
++                                            block2.size,
++                                            e_block_size,
++                                            b1_transpose_inverse_ete,
++                                            buffer + block2.offset,
++                                            local_lhs,
++                                            lhs);
+     }
+   }
+ }
+@@ -663,7 +970,8 @@
+ // that this function uses the template parameters.
+ template <int kRowBlockSize, int kEBlockSize, int kFBlockSize>
+ void SchurEliminator<kRowBlockSize, kEBlockSize, kFBlockSize>::
+-    EBlockRowOuterProduct(const BlockSparseMatrixData& A,
++    EBlockRowOuterProduct(double* local_lhs,
++                          const BlockSparseMatrixData& A,
+                           int row_block_index,
+                           BlockRandomAccessMatrix* lhs) {
+   const CompressedRowBlockStructure* bs = A.block_structure();
+@@ -675,41 +983,60 @@
+     DCHECK_GE(block1, 0);
+
+     const int block1_size = bs->cols[row.cells[i].block_id].size;
+-    int r, c, row_stride, col_stride;
+-    CellInfo* cell_info =
+-        lhs->GetCell(block1, block1, &r, &c, &row_stride, &col_stride);
+-    if (cell_info != nullptr) {
+-      auto lock = MakeConditionalLock(num_threads_, cell_info->m);
+-      // block += b1.transpose() * b1;
+-      // clang-format off
+-      MatrixTransposeMatrixMultiply
+-          <kRowBlockSize, kFBlockSize, kRowBlockSize, kFBlockSize, 1>(
+-          values + row.cells[i].position, row.block.size, block1_size,
+-          values + row.cells[i].position, row.block.size, block1_size,
+-          cell_info->values, r, c, row_stride, col_stride);
+-      // clang-format on
+-    }
+-
+-    for (int j = i + 1; j < row.cells.size(); ++j) {
++    const double* a = values + row.cells[i].position;
++    for (int j = i; j < row.cells.size(); ++j) {
+       const int block2 = row.cells[j].block_id - num_eliminate_blocks_;
+-      DCHECK_GE(block2, 0);
+-      DCHECK_LT(block1, block2);
+-      const int block2_size = bs->cols[row.cells[j].block_id].size;
+-      int r, c, row_stride, col_stride;
+-      CellInfo* cell_info =
+-          lhs->GetCell(block1, block2, &r, &c, &row_stride, &col_stride);
+-      if (cell_info != nullptr) {
+-        // block += b1.transpose() * b2;
+-        auto lock = MakeConditionalLock(num_threads_, cell_info->m);
+-        // clang-format off
+-        MatrixTransposeMatrixMultiply
+-            <kRowBlockSize, kFBlockSize, kRowBlockSize, kFBlockSize, 1>(
+-                values + row.cells[i].position, row.block.size, block1_size,
+-                values + row.cells[j].position, row.block.size, block2_size,
+-                cell_info->values, r, c, row_stride, col_stride);
+-        // clang-format on
+-      }
+-    }
++      DCHECK_LE(block1, block2);
++      UpdateLhsBlock<true, kRowBlockSize, 1>(block1,
++                                           block2,
++                                           block1_size,
++                                           bs->cols[row.cells[j].block_id].size,
++                                           row.block.size,
++                                           a,
++                                           values + row.cells[j].position,
++                                           local_lhs,
++                                           lhs);
++    }
++  }
++}
++
++template <int kRowBlockSize, int kEBlockSize, int kFBlockSize>
++template <bool kTransposeA, int kInner, int kOperation>
++void SchurEliminator<kRowBlockSize, kEBlockSize, kFBlockSize>::UpdateLhsBlock(
++    int block1,
++    int block2,
++    int size1,
++    int size2,
++    int inner,
++    const double* a,
++    const double* b,
++    double* local_lhs,
++    BlockRandomAccessMatrix* lhs) {
++  constexpr int kRowA = kTransposeA ? kInner : kFBlockSize;
++  constexpr int kColA = kTransposeA ? kFBlockSize : kInner;
++  const int row_a = kTransposeA ? inner : size1;
++  const int col_a = kTransposeA ? size1 : inner;
++  const auto multiply = [&](double* dst, int r, int c, int rows, int cols) {
++    // clang-format off
++    SchurMatrixMultiply
++        <kTransposeA, kMixedFBlocks, kRowA, kColA, kInner, kFBlockSize, kOperation>(
++            use_accelerate_sparse_schur_,
++            a, row_a, col_a, b, inner, size2,
++            dst, r, c, rows, cols);
++    // clang-format on
++  };
++
++  const int cell_idx = FindHotCell(block1, block2);
++  if (cell_idx >= 0) {
++    multiply(local_lhs + hot_cells_[cell_idx].offset, 0, 0, size1, size2);
++    return;
++  }
++  int r, c, row_stride, col_stride;
++  CellInfo* cell_info =
++      lhs->GetCell(block1, block2, &r, &c, &row_stride, &col_stride);
++  if (cell_info != nullptr) {
++    auto lock = MakeConditionalLock(num_threads_, cell_info->m);
++    multiply(cell_info->values, r, c, row_stride, col_stride);
+   }
+ }
+
+--- a/internal/ceres/small_blas.h
++++ b/internal/ceres/small_blas.h
+@@ -34,6 +34,8 @@
+
+ #ifndef CERES_INTERNAL_SMALL_BLAS_H_
+ #define CERES_INTERNAL_SMALL_BLAS_H_
++
++#include <type_traits>
+
+ #include "ceres/internal/eigen.h"
+ #include "ceres/internal/export.h"
+@@ -553,6 +555,130 @@
+ #endif  // CERES_NO_CUSTOM_BLAS
+ }
+
++template <typename Function>
++inline void DispatchSchurFBlockSize(int size, const Function& function) {
++  switch (size) {
++    case 6:
++      function(std::integral_constant<int, 6>{});
++      break;
++    case 5:
++      function(std::integral_constant<int, 5>{});
++      break;
++    case 3:
++      function(std::integral_constant<int, 3>{});
++      break;
++    case 4:
++      function(std::integral_constant<int, 4>{});
++      break;
++    case 8:
++      function(std::integral_constant<int, 8>{});
++      break;
++    default:
++      function(std::integral_constant<int, Eigen::Dynamic>{});
++      break;
++  }
++}
++
++// The Schur eliminator can have fixed residual and E dimensions but mixed F
++// dimensions (for example, ordinary and gauge-fixed camera poses). Use the
++// custom kernel even when dispatch makes every dimension fixed so that the
++// dot products keep the dynamic kernel's order of arithmetic.
++template <bool kTransposeA,
++          bool kDispatch,
++          int kRowA,
++          int kColA,
++          int kRowB,
++          int kColB,
++          int kOperation>
++inline void SchurMatrixMultiply(
++    bool dispatch_f_blocks,
++    const double* A,
++    const int num_row_a,
++    const int num_col_a,
++    const double* B,
++    const int num_row_b,
++    const int num_col_b,
++    double* C,
++    const int start_row_c,
++    const int start_col_c,
++    const int row_stride_c,
++    const int col_stride_c) {
++#ifndef CERES_NO_CUSTOM_BLAS
++  constexpr int kInner = kTransposeA ? kRowA : kColA;
++  constexpr int kOuterA = kTransposeA ? kColA : kRowA;
++  if constexpr (kDispatch && (kInner == 2 || kInner == 3) && kRowB == kInner &&
++                (kOuterA == Eigen::Dynamic || kColB == Eigen::Dynamic)) {
++    if (dispatch_f_blocks) {
++      const auto multiply = [&](auto outer_a, auto cols_b) {
++        constexpr int kOuter = decltype(outer_a)::value;
++        constexpr int kKernelRowA = kTransposeA ? kInner : kOuter;
++        constexpr int kKernelColA = kTransposeA ? kOuter : kInner;
++        constexpr int kKernelColB = decltype(cols_b)::value;
++        if constexpr (kTransposeA) {
++          MatrixTransposeMatrixMultiplyNaive<
++              kKernelRowA, kKernelColA, kRowB, kKernelColB, kOperation>(
++              A, num_row_a, num_col_a, B, num_row_b, num_col_b,
++              C, start_row_c, start_col_c, row_stride_c, col_stride_c);
++        } else {
++          MatrixMatrixMultiplyNaive<
++              kKernelRowA, kKernelColA, kRowB, kKernelColB, kOperation>(
++              A, num_row_a, num_col_a, B, num_row_b, num_col_b,
++              C, start_row_c, start_col_c, row_stride_c, col_stride_c);
++        }
++      };
++      const auto dispatch_b = [&](auto outer_a) {
++        if constexpr (kColB == Eigen::Dynamic) {
++          DispatchSchurFBlockSize(num_col_b, [&](auto cols_b) {
++            multiply(outer_a, cols_b);
++          });
++        } else {
++          multiply(outer_a, std::integral_constant<int, kColB>{});
++        }
++      };
++      if constexpr (kOuterA == Eigen::Dynamic) {
++        DispatchSchurFBlockSize(kTransposeA ? num_col_a : num_row_a, dispatch_b);
++      } else {
++        dispatch_b(std::integral_constant<int, kOuterA>{});
++      }
++      return;
++    }
++  }
++#endif
++  if constexpr (kTransposeA) {
++    CERES_CALL_GEMM(MatrixTransposeMatrixMultiply)
++  } else {
++    CERES_CALL_GEMM(MatrixMatrixMultiply)
++  }
++}
++
++template <bool kTransposeA, bool kDispatch, int kRowA, int kColA, int kOperation>
++inline void SchurMatrixVectorMultiply(bool dispatch_f_blocks,
++                                      const double* A,
++                                      int num_row_a,
++                                      int num_col_a,
++                                      const double* b,
++                                      double* c) {
++  const auto multiply = [&](auto cols_a) {
++    constexpr int kKernelColA = decltype(cols_a)::value;
++    if constexpr (kTransposeA) {
++      MatrixTransposeVectorMultiply<kRowA, kKernelColA, kOperation>(
++          A, num_row_a, num_col_a, b, c);
++    } else {
++      MatrixVectorMultiply<kRowA, kKernelColA, kOperation>(
++          A, num_row_a, num_col_a, b, c);
++    }
++  };
++#ifndef CERES_NO_CUSTOM_BLAS
++  if constexpr (kDispatch && kRowA == 2 && kColA == Eigen::Dynamic) {
++    if (dispatch_f_blocks) {
++      DispatchSchurFBlockSize(num_col_a, multiply);
++      return;
++    }
++  }
++#endif
++  multiply(std::integral_constant<int, kColA>{});
++}
++
+ #undef CERES_GEMM_BEGIN
+ #undef CERES_GEMM_EIGEN_HEADER
+ #undef CERES_GEMM_NAIVE_HEADER

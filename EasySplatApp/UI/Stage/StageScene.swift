@@ -1,0 +1,1256 @@
+import Combine
+import CoreGraphics
+import EasySplatCore
+import Foundation
+import MetalSplatter
+import simd
+
+struct StageSplatSource: Equatable {
+    var url: URL
+    var configuration: SplatViewerSceneConfiguration
+    var reloadToken: Int = 0
+
+    static func viewerBounds(_ bounds: SplatSceneBounds?) -> ViewerSceneBounds? {
+        guard let bounds, bounds.radius.isFinite, bounds.radius > 0,
+              bounds.center.x.isFinite, bounds.center.y.isFinite, bounds.center.z.isFinite else {
+            return nil
+        }
+        return ViewerSceneBounds(
+            center: SIMD3<Float>(Float(bounds.center.x), Float(bounds.center.y), Float(bounds.center.z)),
+            radius: Float(bounds.radius)
+        )
+    }
+}
+
+struct StageFocusContext: Equatable {
+    var preference: ViewerFocusPreference?
+    var leveling: ViewerLeveling?
+    var automaticLeveling: ViewerLeveling?
+    var openingView: ViewerOpeningView?
+}
+
+enum StageViewerEdit: Equatable {
+    case focus(ViewerFocusPreference)
+    case leveling(ViewerLeveling?)
+    case automaticLeveling(ViewerLeveling?)
+    case openingView(ViewerOpeningView?)
+}
+
+enum StageSplatPresence: Equatable {
+    case none
+    case preview
+    case final
+    case finalFailed
+}
+
+struct StageLivePreview: Equatable {
+    var url: URL
+    var publication: Int
+    var bounds: ViewerSceneBounds
+}
+
+enum StageBinding: Equatable {
+    case none
+    case finishedProject(URL)
+    case liveRun(URL)
+
+    var projectURL: URL? {
+        switch self {
+        case .none: nil
+        case .finishedProject(let url), .liveRun(let url): url
+        }
+    }
+}
+
+@MainActor
+final class StageScene: ObservableObject {
+    let viewport: ViewportModel
+
+    @Published private(set) var binding: StageBinding = .none
+    @Published private(set) var frames: [StageFrame] = []
+    @Published private(set) var canShowCameras = false
+    @Published private var cameraVisibility = StageTuning.showsCamerasWhileSolving
+    @Published private var pointVisibility = StageTuning.showsPointsWhileSolving
+    @Published var cameraTintMode: StageCameraTintMode = .uniform {
+        didSet {
+            guard cameraTintMode != oldValue else { return }
+            refreshOverlay()
+        }
+    }
+    @Published var renderMode: SplatRenderMode = .splat {
+        didSet { viewport.renderMode = renderMode }
+    }
+    @Published private var filmstripVisible = false
+    @Published var selectedFrameName: String? {
+        didSet {
+            guard selectedFrameName != oldValue else { return }
+            viewport.selectedCameraID = selectedFrameName.flatMap { frame(named: $0)?.cameraID }
+            updateFrustumImages()
+        }
+    }
+    @Published private(set) var hoveredFrameName: String?
+    @Published private(set) var lockedFrame: StageFrame?
+    @Published private(set) var previewNotice: StagePreviewNotice?
+    @Published private(set) var isHalted = false
+    @Published private(set) var telemetry: TrainingTelemetry?
+    @Published private(set) var usesTrainingIntrinsics = false
+    @Published var splatPresence: StageSplatPresence = .none
+    @Published private(set) var isOpeningProject = false
+    @Published private(set) var isLoadingFinalSplat = false
+    @Published private(set) var isFocusAvailable = false
+    @Published private(set) var isFocusOn = false
+    @Published private(set) var focusBounds: SplatFocusBounds?
+    @Published var isEditingCrop = false
+    @Published var cropDraft: SplatFocusBounds?
+    @Published var activeCropHandle: SplatCropHandle?
+    @Published var hoveredCropHandle: SplatCropHandle?
+    @Published var isEditingRotation = false
+    @Published var rotationDraft: ViewerLevel?
+    @Published var activeRotationAxis: SplatRotationAxis?
+    @Published var hoveredRotationAxis: SplatRotationAxis?
+    @Published var shownSplatCount: Int?
+    @Published var totalSplatCount: Int?
+    @Published var traceTable: SplatTraceTable?
+    @Published var sessionFocus: ViewerFocusPreference?
+    @Published var sessionLevel: ViewerLevel?
+    @Published var sessionOpeningView: ViewerOpeningCamera??
+    @Published var levelGridActivity: Date?
+    var onViewerEdit: ((URL, StageViewerEdit) -> Void)?
+    var cropEditStart: StageCropEditStart?
+    var cropDrag: StageCropDrag?
+    var pendingCropDraftUndo: SplatFocusBounds?
+    var rotationEditStart: StageRotationEditStart?
+    var rotationDrag: StageRotationDrag?
+    var pendingRotationDraftUndo: ViewerLevel?
+    var cropCountTask: Task<Void, Never>?
+    var traceTableTask: Task<Void, Never>?
+    var gridFadeTask: Task<Void, Never>?
+    var pendingUndo: StageCleanupSnapshot?
+    var countedFilter: SplatFilter?
+    var cropUndoTokens: [StageUndoToken] = []
+    var rotationUndoTokens: [StageUndoToken] = []
+    var focusContext = StageFocusContext() {
+        didSet {
+            guard focusContext != oldValue else { return }
+            syncFocus()
+        }
+    }
+    var onFocusModeChanged: ((URL, ViewerFocusPreference.Mode) -> Void)?
+    var onPreviewLoadFailed: ((String) -> Void)?
+
+    var showsFilmstrip: Bool {
+        get { filmstripVisible }
+        set {
+            filmstripChoice = FilmstripChoice(projectURL: binding.projectURL, shows: newValue)
+            syncFilmstrip()
+        }
+    }
+
+    nonisolated static func defaultShowsFilmstrip(isLiveRun: Bool, trainingHasStarted: Bool) -> Bool {
+        isLiveRun && !trainingHasStarted
+    }
+
+    nonisolated static func isTrainingOrLater(_ stage: PipelineStage?) -> Bool {
+        switch stage {
+        case .trainSplat, .exportSplat, .done: true
+        default: false
+        }
+    }
+
+    var showsCameras: Bool {
+        get { cameraVisibility }
+        set { apply(.userSetCameras(newValue)) }
+    }
+
+    var showsPoints: Bool {
+        get { pointVisibility }
+        set { apply(.userSetPoints(newValue)) }
+    }
+
+    var reducesMotion: Bool {
+        get { viewport.reducesMotion }
+        set { viewport.reducesMotion = newValue }
+    }
+
+    private(set) var choreography = StageChoreography()
+    private var store: LiveRunStore?
+    private var storeObservation: AnyCancellable?
+    private var lockObservation: AnyCancellable?
+    private var tracked = TrackedStoreState()
+    // Combine @Published fires on willSet, so reading store.state inside sink returns the old
+    // value while this cached snapshot has the new one
+    private var liveState: LiveRunState?
+    var bindToken = 0
+
+    private var frameNames: [String] = []
+    private var imageURLs: [String: URL] = [:]
+    private var exactComparisonURLs: [String: URL] = [:]
+    private var projectData: StageProjectData?
+    private var overlaySource: SparseSceneSnapshot?
+    private var overlay: ViewerOverlayScene?
+    private var cameraIDsByName: [String: Int] = [:]
+    private var frameIndexByName: [String: Int] = [:]
+    private var frameIndexByCameraID: [Int: Int] = [:]
+
+    private var livePreview: StageLivePreview?
+    private var finalSplat: StageSplatSource?
+    var finalSceneBounds: ViewerSceneBounds? { finalSplat?.configuration.bounds }
+    private var openingTask: Task<Void, Never>?
+    private var requestedSplat: RequestedSplat?
+    private var previewHasAppeared = false
+    private var trainingHasStarted = false
+    private var frameSources: [String: StageFrameSource] = [:]
+    private var filmstripChoice: FilmstripChoice?
+
+    private struct FilmstripChoice {
+        var projectURL: URL?
+        var shows: Bool
+    }
+    private var placementMoveCount = 0
+    private var preLockPose: (pose: ViewerCameraPose, verticalFOV: Float, orbitDistance: Float)?
+    var automaticLevelBaseline: ViewerLevel?
+    private var finalOpeningDirection: SIMD3<Float>?
+    private var userDirectedCamera = false
+
+    private var finalLoadFailed = false
+    private var previewFocus: PreviewFocus?
+    private var previewFocusTask: Task<Void, Never>?
+    private var hasFramedPreview = false
+
+    private struct PreviewFocus {
+        var bounds: SplatFocusBounds?
+        var home: ViewerOpeningCamera?
+        var sceneUp: SIMD3<Float>
+    }
+
+    var focusSource: SplatFocusSource?
+    var focusCaptureOpening: ViewerOpeningCamera?
+    var focusSceneUp = ViewerSceneLevel.canonicalUp
+    private var focusSplatURL: URL?
+    var isFocusLive = false
+    var holdsFocus = false
+    var focusOverride: Bool?
+    var isCleanupSuspended = false {
+        didSet {
+            guard isCleanupSuspended != oldValue else { return }
+            syncFocus()
+        }
+    }
+    private var dataTask: Task<Void, Never>?
+    private var frameListTask: Task<Void, Never>?
+    private var thumbnailTasks: [Int: Task<Void, Never>] = [:]
+    private var imagedCameraIDs: Set<Int> = []
+    private var stripHoveredFrameName: String?
+    private var viewportHoveredFrameName: String?
+
+    private enum RequestedSplat: Equatable {
+        case preview(Int)
+        case final
+    }
+
+    private struct TrackedStoreState {
+        var runID: Int?
+        var attempt = 0
+        var rawRevision = 0
+        var canonicalRevision = 0
+        var registered: [String] = []
+        var outcome: LiveRunOutcome?
+        var stage: PipelineStage?
+    }
+
+    init(viewport: ViewportModel = ViewportModel()) {
+        self.viewport = viewport
+        viewport.onCameraHover = { [weak self] id in self?.handleCameraHover(id) }
+        viewport.onCameraClick = { [weak self] id in self?.handleCameraClick(id) }
+        viewport.onLoadStateChanged = { [weak self] state in self?.handleLoadState(state) }
+        viewport.canSetOrbitPivot = { [weak self] in
+            self?.isEditingCrop != true && self?.isEditingRotation != true
+        }
+        lockObservation = viewport.$lockedCameraID
+            .removeDuplicates()
+            .sink { [weak self] id in self?.handleLockChanged(id) }
+    }
+
+    func bind(toFinishedProject url: URL, splat: StageSplatSource? = nil) {
+        switch binding {
+        case .liveRun(let current) where current == url && !choreography.isHalted:
+            if let splat { finalSplat = splat }
+            finishLiveRunIfReady()
+            return
+        case .finishedProject(let current) where current == url:
+            guard let splat, splat != finalSplat else { return }
+            let previous = finalSplat
+            finalSplat = splat
+            if let previous, previous.url == splat.url, previous.reloadToken == splat.reloadToken,
+               splatPresence == .final, !isLoadingFinalSplat {
+                let defaultOpening = focusCaptureOpening ?? splat.configuration.openingCamera
+                let opening = effectiveOpeningView ?? defaultOpening
+                let levelingAxis = Self.levelingDirection(
+                    defaultOpening: defaultOpening,
+                    configuration: splat.configuration,
+                    hasSavedOpening: effectiveOpeningView != nil
+                )
+                finalOpeningDirection = levelingAxis
+                viewport.load(
+                    splatURL: splat.url,
+                    kind: .final,
+                    sceneConfiguration: splat.configuration.withOpeningCamera(
+                        opening,
+                        levelingDirection: levelingAxis
+                    ),
+                    reloadToken: splat.reloadToken,
+                    preserveCamera: true
+                )
+                reorientCropDraftUprightIfNeeded()
+                if rotationDrag != nil {
+                    rotationDrag = nil
+                    activeRotationAxis = nil
+                }
+                refreshGuide()
+                return
+            }
+            let hadSplat = previous != nil
+            if !hadSplat {
+                choreography = .finishedProject(hasSplat: true)
+                syncVisibility()
+                setOpening(splatPresence != .final)
+            }
+            loadFinalSplat(splat, preserveCamera: hadSplat)
+            return
+        default:
+            break
+        }
+        resetBinding()
+        binding = .finishedProject(url)
+        syncFilmstrip()
+        finalSplat = splat
+        choreography = .finishedProject(hasSplat: splat != nil)
+        syncVisibility()
+        setOpening(splat != nil)
+        if let splat {
+            loadFinalSplat(splat, preserveCamera: false)
+        }
+        loadProjectData(url, framesCameraWithoutSplat: splat == nil)
+    }
+
+    func bindToLiveRun(store: LiveRunStore, projectURL: URL) {
+        if case .liveRun(let current) = binding, current == projectURL, self.store === store {
+            return
+        }
+        var retainsSplat = false
+        if case .finishedProject(let current) = binding, Self.isSameProject(current, projectURL),
+           splatPresence == .final {
+            retainsSplat = true
+        }
+        resetBinding(keepingSplat: retainsSplat)
+        choreography = StageChoreography(retainingPreviousSplat: retainsSplat)
+        syncSplatPresence()
+        binding = .liveRun(projectURL)
+        syncFilmstrip()
+        self.store = store
+        syncVisibility()
+        loadFrameList(projectURL)
+        storeObservation = store.$state.sink { [weak self] state in
+            self?.storeDidChange(state)
+        }
+    }
+
+    func unbind() {
+        resetBinding()
+    }
+
+    func updateLivePreview(_ preview: StageLivePreview?, notice: StagePreviewNotice?) {
+        guard case .liveRun = binding else { return }
+        if previewNotice != notice { previewNotice = notice }
+        apply(.previewNoticeChanged(notice))
+        guard let preview, preview != livePreview else { return }
+        let isNewPublication = preview.publication != livePreview?.publication
+        livePreview = preview
+        loadPreviewFocusIfNeeded()
+        if isNewPublication {
+            apply(.previewPublished(publication: preview.publication))
+        }
+    }
+
+    private func loadPreviewFocusIfNeeded() {
+        guard case .liveRun(let url) = binding, previewFocusTask == nil else { return }
+        let token = bindToken
+        previewFocusTask = Task { [weak self] in
+            let loaded = await Self.offMain { StageProjectData.loadOpening(projectURL: url) }
+            guard let self, !Task.isCancelled, token == bindToken, case .liveRun = binding,
+                  let resolved = loaded ?? nil else { return }
+            let preference = effectiveFocusPreference
+            let bounds = resolved.focus.flatMap { source in
+                SplatFocus.isOnByDefault(preference: preference, source: source)
+                    ? SplatFocus.bounds(source: source, preference: preference)
+                    : nil
+            }
+            let sceneUp = ViewerSceneLevel.up(cameras: resolved.cameras, canonicalUp: resolved.canonicalUp)
+            let home = effectiveOpeningView
+                ?? ViewerCaptureOpening.opening(stored: nil, cameras: resolved.cameras, canonicalUp: resolved.canonicalUp)
+            guard bounds != nil || home != nil else { return }
+            previewFocus = PreviewFocus(bounds: bounds, home: home, sceneUp: sceneUp)
+            syncFocus()
+            framePreviewIfUntouched()
+        }
+    }
+
+    private func framePreviewIfUntouched() {
+        guard !hasFramedPreview, previewFocus?.home != nil, splatPresence == .preview,
+              !choreography.isFinished else { return }
+        hasFramedPreview = true
+        guard !hasUserMovedCamera else { return }
+        viewport.flyToOpening(duration: StageTuning.openingSettleDuration)
+        notePlacement()
+    }
+
+    func frame(named name: String) -> StageFrame? {
+        frameIndexByName[name].map { frames[$0] }
+    }
+
+    func frame(forCameraID id: Int) -> StageFrame? {
+        frameIndexByCameraID[id].map { frames[$0] }
+    }
+
+    func displayName(of frame: StageFrame) -> String {
+        StageFrameSource.displayName(of: frame, source: frameSources[frame.name])
+    }
+
+    var stillsAreVideoFrames: Bool {
+        !frameSources.isEmpty && frameSources.values.allSatisfy {
+            if case .video = $0 { return true }
+            return false
+        }
+    }
+
+    var unplacedSelection: StageFrame? {
+        guard lockedFrame == nil, let name = selectedFrameName,
+              let frame = frame(named: name), frame.cameraID == nil else { return nil }
+        return frame
+    }
+
+    func activateFrame(named name: String) {
+        if frame(named: name)?.cameraID == nil, lockedFrame != nil {
+            // keep this before leaveLock or it flashes the 3D splat before showing the unplaced photo card
+            selectedFrameName = name
+            leaveLock()
+        }
+        selectedFrameName = name
+        if frame(named: name)?.cameraID != nil {
+            lockToFrame(named: name)
+        }
+    }
+
+    func selectAdjacentFrame(by delta: Int) {
+        let visible = frames
+        guard !visible.isEmpty, delta != 0 else { return }
+        let current = selectedFrameName.flatMap { name in visible.firstIndex { $0.name == name } }
+        let next = current.map { max(0, min(visible.count - 1, $0 + delta)) }
+            ?? (delta > 0 ? 0 : visible.count - 1)
+        guard next != current else { return }
+        activateFrame(named: visible[next].name)
+    }
+
+    @discardableResult
+    func lockToFrame(
+        named name: String,
+        duration: TimeInterval = ViewportModel.defaultFlightDuration
+    ) -> Bool {
+        guard let id = frame(named: name)?.cameraID else { return false }
+        if viewport.lockTargetCameraID == nil, let state = viewport.renderer?.cameraState {
+            preLockPose = (state.pose, state.verticalFOV, state.distance)
+        }
+        userDirectedCamera = true
+        if selectedFrameName != name { selectedFrameName = name }
+        return viewport.lock(toCameraID: id, duration: duration)
+    }
+
+    func unlock() {
+        viewport.unlock()
+    }
+
+    static let lockReturnDuration = Theme.Motion.CameraMove.answer.duration
+
+    func leaveLock() {
+        viewport.unlock()
+        if let preLockPose {
+            viewport.fly(
+                to: preLockPose.pose,
+                verticalFOV: preLockPose.verticalFOV,
+                duration: Self.lockReturnDuration,
+                orbitDistance: preLockPose.orbitDistance
+            )
+        } else {
+            viewport.flyToOpening(duration: Self.lockReturnDuration, curve: Theme.Motion.CameraMove.answer.curve)
+        }
+        preLockPose = nil
+    }
+
+    @discardableResult
+    func stepCamera(by delta: Int) -> Bool {
+        let cameraFrames = frames.filter { $0.cameraID != nil }
+        guard delta != 0, let first = cameraFrames.first, let last = cameraFrames.last else { return false }
+        let duration = ViewportModel.defaultStepDuration
+        if let current = viewport.lockTargetCameraID,
+           let index = cameraFrames.firstIndex(where: { $0.cameraID == current }) {
+            let next = max(0, min(cameraFrames.count - 1, index + delta))
+            guard next != index else { return false }
+            return lockToFrame(named: cameraFrames[next].name, duration: duration)
+        }
+        if let selected = selectedFrameName, cameraFrames.contains(where: { $0.name == selected }) {
+            return lockToFrame(named: selected, duration: duration)
+        }
+        return lockToFrame(named: (delta > 0 ? first : last).name, duration: duration)
+    }
+
+    func hoverFrame(named name: String?) {
+        stripHoveredFrameName = name
+        syncHover()
+    }
+
+    func toggleFocus() {
+        guard isFocusAvailable, !isEditingCrop else { return }
+        let next = !isFocusOn
+        focusOverride = next
+        syncFocus()
+        if let url = binding.projectURL {
+            onFocusModeChanged?(url, next ? .on : .off)
+        }
+    }
+
+    func syncFocus() {
+        guard !holdsFocus else { return }
+        if !isFocusLive, let preview = previewFocus {
+            syncPreviewFocus(preview)
+            return
+        }
+        let preference = effectiveFocusPreference
+        let bounds = isFocusLive ? SplatFocus.bounds(source: focusSource, preference: preference) : nil
+        let opacity = preference?.effectiveMinimumOpacity ?? 0
+        let percentile = preference?.effectiveLargestSplatPercentile ?? 1
+        let hasThresholds = isFocusLive && (opacity > 0 || percentile < 1)
+        let isAvailable = bounds != nil || hasThresholds
+        let isOn = isAvailable && (isEditingCrop || (focusOverride ?? SplatFocus.isOnByDefault(
+            preference: preference,
+            source: focusSource,
+            hasThresholds: hasThresholds
+        )))
+        if isFocusAvailable != isAvailable { isFocusAvailable = isAvailable }
+        if isFocusOn != isOn { isFocusOn = isOn }
+        if focusBounds != bounds { focusBounds = bounds }
+
+        let maximumTrace = isOn ? (traceTable?.maximumTrace(for: percentile) ?? .infinity) : .infinity
+        let thresholdOpacity = isOn ? opacity : 0
+        let crop = isEditingCrop ? cropDraft : (isOn ? bounds : nil)
+        let suspended = isCleanupSuspended && !isEditingCrop
+        let filter = suspended ? SplatFilter.none : SplatCleanupFilter.filter(
+            crop: crop,
+            isEditing: isEditingCrop,
+            minimumOpacity: thresholdOpacity,
+            maximumTrace: maximumTrace
+        )
+        let settled = suspended ? SplatFilter.none : SplatCleanupFilter.filter(
+            crop: crop,
+            isEditing: false,
+            minimumOpacity: thresholdOpacity,
+            maximumTrace: maximumTrace
+        )
+        if viewport.filter != filter { viewport.filter = filter }
+        let settledOverride: SplatFilter? = settled == filter ? nil : settled
+        if viewport.settledFilter != settledOverride { viewport.settledFilter = settledOverride }
+        if viewport.leveling != effectiveLevel { viewport.leveling = effectiveLevel }
+
+        let opening = effectiveOpeningView
+        let framing: ViewportFraming? = bounds != nil || opening != nil
+            ? ViewportFraming(
+                home: opening ?? focusCaptureOpening,
+                fitRegion: isOn ? bounds?.framingSphere : nil,
+                fitOutline: isOn ? bounds.flatMap {
+                    SplatExportSubject.make(focus: $0, convergence: nil, sceneBounds: nil, sceneUp: focusSceneUp)?.points
+                } ?? [] : []
+            )
+            : nil
+        if viewport.framingOverride != framing { viewport.framingOverride = framing }
+        let region = isEditingCrop ? cropDraft : bounds
+        let subject = isFocusLive || focusCaptureOpening != nil
+            ? SplatExportSubject.make(
+                focus: region,
+                convergence: focusCaptureOpening.flatMap(ViewerCaptureOpening.subjectRegion(of:)),
+                sceneBounds: nil,
+                sceneUp: focusSceneUp
+            )
+            : nil
+        if viewport.exportSubject != subject { viewport.exportSubject = subject }
+        scheduleSplatCount(settled)
+    }
+
+    private func syncPreviewFocus(_ preview: PreviewFocus) {
+        let filter = SplatCleanupFilter.filter(
+            crop: preview.bounds, isEditing: false, minimumOpacity: 0, maximumTrace: .infinity
+        )
+        if viewport.filter != filter { viewport.filter = filter }
+        if viewport.settledFilter != nil { viewport.settledFilter = nil }
+        let framing = ViewportFraming(
+            home: preview.home,
+            fitRegion: preview.bounds?.framingSphere,
+            fitOutline: preview.bounds.flatMap {
+                SplatExportSubject.make(focus: $0, convergence: nil, sceneBounds: nil, sceneUp: preview.sceneUp)?.points
+            } ?? []
+        )
+        if viewport.framingOverride != framing { viewport.framingOverride = framing }
+    }
+
+    private func resetFocus() {
+        previewFocusTask?.cancel()
+        previewFocusTask = nil
+        previewFocus = nil
+        hasFramedPreview = false
+        endCropEditing(commit: false)
+        endRotationEditing(commit: false)
+        focusSource = nil
+        focusCaptureOpening = nil
+        focusSceneUp = ViewerSceneLevel.canonicalUp
+        focusSplatURL = nil
+        isFocusLive = false
+        holdsFocus = false
+        focusOverride = nil
+        resetCleanupSession()
+        syncFocus()
+    }
+
+    func handleCameraHover(_ id: Int?) {
+        viewportHoveredFrameName = id.flatMap { frame(forCameraID: $0)?.name }
+        syncHover()
+        updateFrustumImages()
+    }
+
+    func handleCameraClick(_ id: Int) {
+        guard let name = frame(forCameraID: id)?.name else { return }
+        lockToFrame(named: name)
+    }
+
+    func handleLockChanged(_ id: Int?) {
+        let locked = id.flatMap { frame(forCameraID: $0) }
+        if lockedFrame != locked { lockedFrame = locked }
+        if let locked, selectedFrameName != locked.name {
+            selectedFrameName = locked.name
+        }
+        updateFrustumImages()
+    }
+
+    func handleLoadState(_ state: SplatViewerLoadState) {
+        guard let requested = requestedSplat else { return }
+        switch state {
+        case .loading:
+            break
+        case .ready:
+            switch requested {
+            case .preview(let publication):
+                apply(.previewReady(publication: publication))
+                framePreviewIfUntouched()
+            case .final:
+                setLoadingFinal(false)
+                holdsFocus = false
+                isFocusLive = true
+                syncFocus()
+                loadTraceTable()
+                apply(.finalReady)
+                setOpening(false)
+                if case .liveRun(let url) = binding, choreography.isFinished {
+                    settleIntoFinishedProject(url)
+                }
+            }
+        case .failed(let message):
+            requestedSplat = nil
+            finalLoadFailed = requested == .final
+            if requested == .final {
+                setLoadingFinal(false)
+                setOpening(false)
+                holdsFocus = false
+                syncFocus()
+            }
+            apply(.splatLoadFailed)
+            if case .preview = requested { onPreviewLoadFailed?(message) }
+        }
+    }
+
+    private func storeDidChange(_ state: LiveRunState) {
+        guard case .liveRun = binding else { return }
+        if let runID = tracked.runID, runID != state.runID, state.outcome == .running {
+            restartLiveRun()
+        }
+        guard state.outcome != nil else {
+            if tracked.outcome == .running { apply(.runHalted) }
+            tracked.outcome = nil
+            return
+        }
+        liveState = state
+        let previous = tracked
+        tracked.runID = state.runID
+
+        if state.stage != previous.stage {
+            tracked.stage = state.stage
+            if !trainingHasStarted, Self.isTrainingOrLater(state.stage) {
+                trainingHasStarted = true
+                syncFilmstrip()
+            }
+            if frameNames.isEmpty, ProcessingView.showsStage(stage: state.stage), let url = binding.projectURL {
+                loadFrameList(url)
+            }
+        }
+
+        if state.mappingAttempt != previous.attempt {
+            tracked.attempt = state.mappingAttempt
+            if state.mappingAttempt > 0 {
+                if frameNames.isEmpty, let url = binding.projectURL { loadFrameList(url) }
+                apply(.mappingAttemptStarted(state.mappingAttempt))
+            }
+        }
+        if state.canonicalRevision != previous.canonicalRevision {
+            tracked.canonicalRevision = state.canonicalRevision
+            tracked.rawRevision = state.rawSnapshotRevision
+            if state.canonicalScene != nil, choreography.geometry != .canonical {
+                apply(.canonicalSceneArrived)
+            }
+        } else if state.rawSnapshotRevision != previous.rawRevision {
+            tracked.rawRevision = state.rawSnapshotRevision
+            if let snapshot = state.rawSnapshot {
+                apply(.rawSnapshotPresented(attempt: snapshot.attempt))
+            }
+        }
+        if state.registeredImageNames != previous.registered {
+            tracked.registered = state.registeredImageNames
+            rebuildFrames()
+        }
+        if state.outcome != previous.outcome {
+            tracked.outcome = state.outcome
+            switch state.outcome {
+            case .failed:
+                apply(.runHalted)
+            case .finished:
+                finishLiveRunIfReady()
+            case .running, nil:
+                break
+            }
+            syncHalted()
+        }
+    }
+
+    private func restartLiveRun() {
+        guard case .liveRun(let url) = binding, let store else { return }
+        let observedStore = store
+        resetBinding()
+        binding = .liveRun(url)
+        syncFilmstrip()
+        self.store = observedStore
+        syncVisibility()
+        loadFrameList(url)
+        storeObservation = observedStore.$state.dropFirst().sink { [weak self] state in
+            self?.storeDidChange(state)
+        }
+    }
+
+    private func finishLiveRunIfReady() {
+        guard case .liveRun = binding, liveState?.outcome == .finished,
+              finalSplat != nil, !choreography.isFinished else { return }
+        apply(.finalResultAvailable(userMovedCamera: hasUserMovedCamera))
+    }
+
+    private func settleIntoFinishedProject(_ url: URL) {
+        storeObservation = nil
+        store = nil
+        liveState = nil
+        binding = .finishedProject(url)
+        syncFilmstrip()
+        syncHalted()
+        loadProjectData(url, framesCameraWithoutSplat: false)
+    }
+
+    private func apply(_ input: StageChoreography.Input) {
+        for command in choreography.apply(input) {
+            perform(command)
+        }
+        syncHalted()
+        syncSplatPresence()
+    }
+
+    private func perform(_ command: StageChoreography.Command) {
+        switch command {
+        case .clearOverlay:
+            showOverlay(source: nil, orientation: Self.identity)
+
+        case .showRawSnapshot(let framesCamera):
+            guard let snapshot = liveState?.rawSnapshot else { return }
+            showOverlay(source: snapshot.scene, orientation: Self.identity)
+            if framesCamera { frameCamera() }
+
+        case .showCanonical(let turnsUpright):
+            guard let state = liveState, let canonical = state.canonicalScene else { return }
+            let rotation = state.sourceToCanonical ?? Self.identity
+            if turnsUpright {
+                showOverlay(source: canonical, orientation: rotation.inverse)
+                let framing = currentOverlay.flatMap { overlay in
+                    StageFraming.pose(
+                        fitting: overlay,
+                        orientation: Self.identity,
+                        verticalFOV: viewport.cameraFraming.verticalFOV,
+                        aspectRatio: viewport.cameraFraming.aspectRatio
+                    )
+                }
+                viewport.setOverlayOrientation(
+                    Self.identity,
+                    duration: StageTuning.uprightTurnDuration,
+                    flyingTo: choreography.hasSplat ? nil : framing,
+                    verticalFOV: nil
+                )
+                notePlacement()
+            } else {
+                showOverlay(source: canonical, orientation: Self.identity)
+                if !choreography.hasSplat { frameCamera() }
+            }
+            rebuildFrames()
+
+        case .setVisibility:
+            syncVisibility()
+
+        case .loadPreview(let publication):
+            guard let preview = livePreview, preview.publication == publication else { return }
+            requestedSplat = .preview(publication)
+            viewport.load(
+                splatURL: preview.url,
+                kind: .preview,
+                sceneConfiguration: SplatViewerSceneConfiguration(bounds: preview.bounds),
+                reloadToken: publication,
+                preserveCamera: true
+            )
+
+        case .unloadSplat:
+            requestedSplat = nil
+            viewport.unloadSplat()
+
+        case .loadFinal:
+            guard let splat = finalSplat else { return }
+            loadFinalSplat(splat, preserveCamera: true)
+
+        case .settleToOpeningCamera:
+            viewport.flyToOpening(duration: StageTuning.openingSettleDuration)
+            notePlacement()
+        }
+    }
+
+    private static func levelingDirection(
+        defaultOpening: ViewerOpeningCamera?,
+        configuration: SplatViewerSceneConfiguration,
+        hasSavedOpening: Bool
+    ) -> SIMD3<Float>? {
+        defaultOpening?.forward
+            ?? configuration.openingDirection
+            ?? (hasSavedOpening ? SIMD3<Float>(0, 0, -1) : nil)
+    }
+
+    private func loadFinalSplat(_ splat: StageSplatSource, preserveCamera: Bool) {
+        let token = bindToken
+        let projectURL = binding.projectURL
+        let liveCameras = overlay.map { Self.isIdentity($0.modelOrientation) ? $0.cameras : [] } ?? []
+        requestedSplat = nil
+        finalLoadFailed = false
+        setLoadingFinal(true)
+        openingTask?.cancel()
+        openingTask = Task { [weak self] in
+            let loaded = await Self.offMain {
+                projectURL.flatMap(StageProjectData.loadOpening(projectURL:))
+            }
+            guard let self, !Task.isCancelled, token == bindToken, finalSplat == splat else { return }
+            let resolved = loaded ?? nil
+            let cameras = resolved?.cameras ?? liveCameras
+            let canonicalUp = resolved.map(\.canonicalUp) ?? ViewerSceneLevel.canonicalUp
+            let opening = ViewerCaptureOpening.opening(
+                stored: splat.configuration.openingCamera,
+                cameras: cameras,
+                canonicalUp: canonicalUp
+            )
+            let saved = prepareFocus(
+                for: splat,
+                source: resolved?.focus,
+                captureOpening: opening,
+                sceneUp: ViewerSceneLevel.up(cameras: cameras, canonicalUp: canonicalUp)
+            )
+            let defaultOpening = opening ?? splat.configuration.openingCamera
+            let loadedOpening = saved ?? defaultOpening
+            let levelingAxis = Self.levelingDirection(
+                defaultOpening: defaultOpening,
+                configuration: splat.configuration,
+                hasSavedOpening: saved != nil
+            )
+            finalOpeningDirection = levelingAxis
+            if isLiveRun {
+                levelFreshResult(cameras: cameras, frame: Self.levelingFrame(
+                    openingDirection: levelingAxis,
+                    isFlipped: splat.configuration.isViewOnlyFlipActive
+                ))
+            }
+            requestedSplat = .final
+            viewport.load(
+                splatURL: splat.url,
+                kind: .final,
+                sceneConfiguration: splat.configuration.withOpeningCamera(
+                    loadedOpening,
+                    levelingDirection: levelingAxis
+                ),
+                reloadToken: splat.reloadToken,
+                preserveCamera: preserveCamera
+            )
+        }
+    }
+
+    private func prepareFocus(
+        for splat: StageSplatSource,
+        source: SplatFocusSource?,
+        captureOpening: ViewerOpeningCamera?,
+        sceneUp: SIMD3<Float>
+    ) -> ViewerOpeningCamera? {
+        if splat.url != focusSplatURL {
+            focusSplatURL = splat.url
+            focusOverride = nil
+            endCropEditing(commit: false)
+            endRotationEditing(commit: false)
+            resetCleanupSession()
+        }
+        viewport.leveling = effectiveLevel
+        focusSource = source
+        focusCaptureOpening = captureOpening
+        focusSceneUp = sceneUp
+        guard splatPresence == .none else {
+            holdsFocus = true
+            return nil
+        }
+        holdsFocus = false
+        isFocusLive = true
+        syncFocus()
+        return effectiveOpeningView
+    }
+
+    private static func isIdentity(_ rotation: simd_quatf) -> Bool {
+        abs(simd_normalize(rotation).real) > 0.99999
+    }
+
+    private func setOpening(_ opening: Bool) {
+        if isOpeningProject != opening { isOpeningProject = opening }
+    }
+
+    private func setLoadingFinal(_ loading: Bool) {
+        if isLoadingFinalSplat != loading { isLoadingFinalSplat = loading }
+    }
+
+    private static let identity = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+
+    private var currentOverlay: ViewerOverlayScene? { overlay }
+
+    var splatSpaceCameras: [ViewerOverlayCamera] {
+        guard let overlay, Self.isIdentity(overlay.modelOrientation) else { return [] }
+        return overlay.cameras
+    }
+
+    var isLiveRun: Bool {
+        if case .liveRun = binding { return true }
+        return false
+    }
+
+    static func levelingFrame(openingDirection: SIMD3<Float>?, isFlipped: Bool) -> (flip: simd_quatf, heading: SIMD3<Float>) {
+        let heading = ViewerCameraState.stableHorizontalHeading(for: openingDirection ?? SIMD3(0, 0, -1))
+        return (isFlipped ? simd_quatf(angle: .pi, axis: heading) : identity, heading)
+    }
+
+    var levelingFrame: (flip: simd_quatf, heading: SIMD3<Float>)? {
+        if viewport.hasSplat, let renderer = viewport.renderer { return renderer.levelingFrame }
+        guard let configuration = finalSplat?.configuration else { return nil }
+        return Self.levelingFrame(
+            openingDirection: finalOpeningDirection
+                ?? configuration.levelingDirection
+                ?? configuration.openingCamera?.forward
+                ?? configuration.openingDirection,
+            isFlipped: configuration.isViewOnlyFlipActive
+        )
+    }
+
+    private func showOverlay(source: SparseSceneSnapshot?, orientation: simd_quatf) {
+        overlaySource = source
+        let next = source.map {
+            StageOverlayBuilder.overlay(from: $0, tintMode: cameraTintMode, modelOrientation: orientation)
+        }
+        overlay = next
+        cameraIDsByName = StageOverlayBuilder.cameraIDs(of: next)
+        viewport.setOverlay(next)
+        let hasCameras = !(next?.cameras.isEmpty ?? true)
+        if canShowCameras != hasCameras { canShowCameras = hasCameras }
+        syncVisibility()
+        rebuildFrames()
+    }
+
+    private func refreshOverlay() {
+        guard let source = overlaySource else { return }
+        let next = StageOverlayBuilder.overlay(from: source, tintMode: cameraTintMode, modelOrientation: Self.identity)
+        overlay = next
+        viewport.setOverlay(next)
+    }
+
+    private func frameCamera() {
+        guard let overlay else { return }
+        let framing = viewport.cameraFraming
+        guard let pose = StageFraming.pose(
+            fitting: overlay,
+            orientation: overlay.modelOrientation,
+            verticalFOV: framing.verticalFOV,
+            aspectRatio: framing.aspectRatio
+        ) else { return }
+        viewport.fly(to: pose, verticalFOV: nil, duration: 0)
+        notePlacement()
+    }
+
+    private func notePlacement() {
+        placementMoveCount = viewport.userCameraMoveCount
+        userDirectedCamera = false
+    }
+
+    private var hasUserMovedCamera: Bool {
+        userDirectedCamera || viewport.userCameraMoveCount != placementMoveCount
+    }
+
+    private func syncVisibility() {
+        let cameras = choreography.showsCameras
+        let points = choreography.showsPoints
+        if cameraVisibility != cameras { cameraVisibility = cameras }
+        if pointVisibility != points { pointVisibility = points }
+        var options = viewport.overlayOptions
+        options.showsCameras = cameras
+        options.showsPoints = points
+        if options != viewport.overlayOptions { viewport.overlayOptions = options }
+    }
+
+    private func syncHalted() {
+        let halted = choreography.isHalted
+        if isHalted != halted { isHalted = halted }
+    }
+
+    private func syncSplatPresence() {
+        let presence: StageSplatPresence = switch choreography.splat {
+        case .preview(_, true): .preview
+        case .final(true): .final
+        default: choreography.retainsPreviousSplat ? .final : finalLoadFailed ? .finalFailed : .none
+        }
+        if presence == .preview, !previewHasAppeared {
+            previewHasAppeared = true
+            syncFilmstrip()
+        }
+        if splatPresence != presence { splatPresence = presence }
+    }
+
+    private static func isSameProject(_ a: URL?, _ b: URL?) -> Bool {
+        guard let b else { return a == nil }
+        return ProjectSummary.hasSameLocation(a, b)
+    }
+
+    private func syncFilmstrip() {
+        if let choice = filmstripChoice, !Self.isSameProject(choice.projectURL, binding.projectURL) {
+            filmstripChoice = nil
+        }
+        let shown = filmstripChoice?.shows
+            ?? Self.defaultShowsFilmstrip(
+                isLiveRun: isLiveRun,
+                trainingHasStarted: trainingHasStarted || previewHasAppeared
+            )
+        if filmstripVisible != shown { filmstripVisible = shown }
+    }
+
+    private func syncHover() {
+        let name = stripHoveredFrameName ?? viewportHoveredFrameName
+        if hoveredFrameName != name { hoveredFrameName = name }
+    }
+
+    private func rebuildFrames() {
+        let source: StageRegistrationSource
+        let scene = overlaySource
+        switch binding {
+        case .none:
+            source = .none
+        case .finishedProject:
+            guard let projectData else { return }
+            if let evidence = projectData.evidence {
+                source = .evidence(evidence)
+            } else {
+                source = projectData.scene == nil ? .none : .acceptedModel
+            }
+        case .liveRun:
+            let state = liveState
+            if choreography.geometry == .canonical {
+                source = state?.viewEvidence.map(StageRegistrationSource.evidence) ?? .acceptedModel
+            } else if let state, state.mappingAttempt > 0 {
+                source = .liveMapping(registered: state.registeredNameSet)
+            } else {
+                source = .none
+            }
+        }
+        let next = StageFrameAssembler.assemble(
+            names: frameNames,
+            registration: source,
+            scene: scene,
+            cameraIDsByName: cameraIDsByName,
+            imageURLs: imageURLs,
+            exactComparisonURLs: exactComparisonURLs
+        )
+        guard next != frames else { return }
+        frames = next
+        frameIndexByName = Dictionary(next.enumerated().map { ($1.name, $0) }, uniquingKeysWith: { a, _ in a })
+        frameIndexByCameraID = Dictionary(
+            next.enumerated().compactMap { index, frame in frame.cameraID.map { ($0, index) } },
+            uniquingKeysWith: { a, _ in a }
+        )
+        if let selected = selectedFrameName {
+            viewport.selectedCameraID = frame(named: selected)?.cameraID
+        }
+        if let locked = lockedFrame {
+            let refreshed = locked.cameraID.flatMap { frame(forCameraID: $0) }
+            if refreshed != lockedFrame { lockedFrame = refreshed }
+        }
+    }
+
+    private func loadFrameList(_ url: URL) {
+        let token = bindToken
+        frameListTask?.cancel()
+        frameListTask = Task { [weak self] in
+            guard let list = await Self.offMain({ StageProjectData.loadFrameList(projectURL: url) }),
+                  let self, !Task.isCancelled, token == bindToken else { return }
+            guard projectData == nil else { return }
+            frameNames = list.names
+            imageURLs = list.imageURLs
+            frameSources = list.sources
+            rebuildFrames()
+        }
+    }
+
+    private func loadProjectData(_ url: URL, framesCameraWithoutSplat: Bool) {
+        let token = bindToken
+        dataTask?.cancel()
+        dataTask = Task { [weak self] in
+            let data = await Self.offMain { StageProjectData.load(projectURL: url, isCancelled: { Task.isCancelled }) }
+            guard let self, !Task.isCancelled, token == bindToken else { return }
+            guard let data = data ?? nil else { return }
+            projectData = data
+            frameListTask?.cancel()
+            frameNames = data.orderedNames
+            imageURLs = data.imageURLs
+            frameSources = data.frameSources
+            exactComparisonURLs = data.exactComparisonURLs
+            telemetry = data.telemetry
+            usesTrainingIntrinsics = data.usesTrainingIntrinsics
+            if data.scene != nil || overlaySource == nil {
+                showOverlay(source: data.scene, orientation: Self.identity)
+            } else {
+                rebuildFrames()
+            }
+            if framesCameraWithoutSplat, finalSplat == nil { frameCamera() }
+        }
+    }
+
+    private static func offMain<T: Sendable>(
+        _ work: @escaping @Sendable () -> T
+    ) async -> T? {
+        let task = Task.detached(priority: .userInitiated) { work() }
+        let value = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+        return Task.isCancelled ? nil : value
+    }
+
+    // only upload frustum thumbnails for hovered/selected/locked cams or big shoots eat VRAM alive
+    private func updateFrustumImages() {
+        var wanted: [Int: URL] = [:]
+        for name in [viewportHoveredFrameName, stripHoveredFrameName, selectedFrameName, lockedFrame?.name] {
+            guard let name, let frame = frame(named: name), let id = frame.cameraID,
+                  let url = frame.comparisonImageURL ?? frame.imageURL else { continue }
+            wanted[id] = url
+        }
+        for id in imagedCameraIDs where wanted[id] == nil {
+            viewport.setFrustumImage(nil, forCameraID: id)
+        }
+        imagedCameraIDs = imagedCameraIDs.filter { wanted[$0] != nil }
+        for (id, task) in thumbnailTasks where wanted[id] == nil {
+            task.cancel()
+            thumbnailTasks[id] = nil
+        }
+        for (id, url) in wanted where !imagedCameraIDs.contains(id) && thumbnailTasks[id] == nil {
+            let pixels = StageTuning.frustumThumbnailPixels
+            thumbnailTasks[id] = Task { [weak self] in
+                let image = await StageThumbnails.image(at: url, maxPixelSize: pixels)
+                guard let self, !Task.isCancelled else { return }
+                thumbnailTasks[id] = nil
+                guard let image else { return }
+                imagedCameraIDs.insert(id)
+                viewport.setFrustumImage(image, forCameraID: id)
+            }
+        }
+    }
+
+    private func resetBinding(keepingSplat: Bool = false) {
+        bindToken &+= 1
+        dataTask?.cancel()
+        dataTask = nil
+        openingTask?.cancel()
+        openingTask = nil
+        frameListTask?.cancel()
+        frameListTask = nil
+        for task in thumbnailTasks.values { task.cancel() }
+        thumbnailTasks = [:]
+        imagedCameraIDs = []
+        storeObservation = nil
+        store = nil
+        liveState = nil
+        tracked = TrackedStoreState()
+        choreography = StageChoreography()
+        if keepingSplat {
+            viewport.unlock()
+            viewport.setOverlay(nil)
+        } else {
+            viewport.reset()
+        }
+        projectData = nil
+        overlaySource = nil
+        overlay = nil
+        cameraIDsByName = [:]
+        frameNames = []
+        imageURLs = [:]
+        exactComparisonURLs = [:]
+        livePreview = nil
+        finalSplat = nil
+        requestedSplat = nil
+        placementMoveCount = viewport.userCameraMoveCount
+        userDirectedCamera = false
+        preLockPose = nil
+        finalOpeningDirection = nil
+        stripHoveredFrameName = nil
+        viewportHoveredFrameName = nil
+        binding = .none
+        if !frames.isEmpty { frames = [] }
+        frameIndexByName = [:]
+        frameIndexByCameraID = [:]
+        canShowCameras = false
+        selectedFrameName = nil
+        hoveredFrameName = nil
+        lockedFrame = nil
+        previewNotice = nil
+        isHalted = false
+        telemetry = nil
+        usesTrainingIntrinsics = false
+        previewHasAppeared = false
+        trainingHasStarted = false
+        frameSources = [:]
+        finalLoadFailed = false
+        resetFocus()
+        setOpening(false)
+        setLoadingFinal(false)
+        if splatPresence != .none { splatPresence = .none }
+        syncVisibility()
+    }
+}
