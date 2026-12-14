@@ -1,0 +1,469 @@
+{
+  "schemaVersion": 1,
+  "components": [
+    {
+      "name": "SPZCodec",
+      "role": "Native SPZ import and version 4 export.",
+      "upstream": {
+        "repository": "https://github.com/nianticlabs/spz",
+        "commit": "affd0ecea7fbb4c265ee119475af7ee5b2997482",
+        "commitURL": "https://github.com/nianticlabs/spz/commit/affd0ecea7fbb4c265ee119475af7ee5b2997482"
+      },
+      "localSource": {
+        "basis": "Bounded SPZ codec source is based on upstream commit affd0ecea7fbb4c265ee119475af7ee5b2997482; local decoder and C ABI bridge contents are identified by the per-file SHA-256 hashes below.",
+        "changes": "Include paths and public constants were adapted for SwiftPM. Caller working-set and allocation failures have a separate retryable status; fixed input/packed/count limits are unchanged.",
+        "licensePath": "ThirdParty/MetalSplatter/SPZCodec/LICENSE",
+        "license": "MIT",
+        "licenseSha256": "d2b852220d1043148f523c4154e8bf7d9c5e419aede33b4c94115cfc457e4714",
+        "upstreamFileBase": "https://github.com/nianticlabs/spz/blob/affd0ecea7fbb4c265ee119475af7ee5b2997482/",
+        "bridgeOrigin": "Project C ABI integration bridge, identified by its source hashes; no private source path is retained.",
+        "licenseURL": "https://github.com/nianticlabs/spz/blob/affd0ecea7fbb4c265ee119475af7ee5b2997482/LICENSE",
+        "bridgeFiles": [
+          "SPZCodec/include/ESSpz.h",
+          "SPZCodec/include/ESSpzExport.h",
+          "SPZCodec/spz/export-spz.cc",
+          "SPZCodec/spz/import-spz.cc"
+        ],
+        "decoderFiles": [
+          "SPZCodec/spz/cc/load-spz.cc",
+          "SPZCodec/spz/cc/load-spz.h",
+          "SPZCodec/spz/cc/splat-types.cc",
+          "SPZCodec/spz/cc/splat-types.h",
+          "SPZCodec/spz/cc/splat-utils.h",
+          "SPZCodec/spz/cc/splat-c-types.h"
+        ],
+        "publicConstantAdjustment": "Replaced six function-like integer constant macros with typed static const uint64_t/uint32_t declarations for Swift import compatibility; names and values are unchanged."
+      },
+      "files": [
+        {
+          "path": "SPZCodec/include/ESSpz.h",
+          "sha256": "1a6b95fe06ee391317da6598196f501e19340586002ddd2a6207f2dde4e6d7d0",
+          "origin": "Local C ABI bridge with bounded import, Swift-compatible constants and distinct transient memory failure status."
+        },
+        {
+          "path": "SPZCodec/include/ESSpzExport.h",
+          "sha256": "030dfdae06cd334bb252f2711a29ef1a57a70449d4b404c6811d12988c050864",
+          "origin": "Local C ABI bridge for streaming version 4 export with the vendored packing rules; adds no upstream code."
+        },
+        {
+          "path": "SPZCodec/spz/cc/load-spz.cc",
+          "sha256": "17e2f73904db8720a32a2361c7fbe83db78e4c87bc7cd9c0209d902cbbac23cb",
+          "upstreamBasis": "https://github.com/nianticlabs/spz/blob/affd0ecea7fbb4c265ee119475af7ee5b2997482/src/cc/load-spz.cc"
+        },
+        {
+          "path": "SPZCodec/spz/cc/load-spz.h",
+          "sha256": "23a160b0fdc5f32684f2317312b07a55d39b25a905799cbac83490393c32a9fb",
+          "upstreamBasis": "https://github.com/nianticlabs/spz/blob/affd0ecea7fbb4c265ee119475af7ee5b2997482/src/cc/load-spz.h"
+        },
+        {
+          "path": "SPZCodec/spz/cc/splat-c-types.h",
+          "sha256": "726aa56d344821e665db4e0191b67e2d34b24395629cc0bc824f06b28ccd6ee6",
+          "upstreamBasis": "https://github.com/nianticlabs/spz/blob/affd0ecea7fbb4c265ee119475af7ee5b2997482/src/cc/splat-c-types.h"
+        },
+        {
+          "path": "SPZCodec/spz/cc/splat-types.cc",
+          "sha256": "c91f19bb96fbf89393bd07c336c93d96f5990dda12e348defbbf089f434cab7c",
+          "upstreamBasis": "https://github.com/nianticlabs/spz/blob/affd0ecea7fbb4c265ee119475af7ee5b2997482/src/cc/splat-types.cc"
+        },
+        {
+          "path": "SPZCodec/spz/cc/splat-types.h",
+          "sha256": "a892a9b646b94dfef5ea76cd0b6a90471ea7fe5d0401ff46e9b76f74f37c0701",
+          "upstreamBasis": "https://github.com/nianticlabs/spz/blob/affd0ecea7fbb4c265ee119475af7ee5b2997482/src/cc/splat-types.h"
+        },
+        {
+          "path": "SPZCodec/spz/cc/splat-utils.h",
+          "sha256": "bd61c7418d880ac909e9df14f8c8626fd9ee0e4cf740ce9a14e0c0e843ce4ab9",
+          "upstreamBasis": "https://github.com/nianticlabs/spz/blob/affd0ecea7fbb4c265ee119475af7ee5b2997482/src/cc/splat-utils.h"
+        },
+        {
+          "path": "SPZCodec/spz/export-spz.cc",
+          "sha256": "19c180e23b3eab4fb8abb52d8f1342896e280e550fc4b956c00542b540040da1",
+          "origin": "Local C ABI bridge for streaming version 4 export with the vendored packing rules; adds no upstream code."
+        },
+        {
+          "path": "SPZCodec/spz/import-spz.cc",
+          "sha256": "aae73107db0c1184c98b644e161b18c1275edd3e4183e5cb3db0ce93e088f17e",
+          "origin": "Local C ABI bridge with bounded import, Swift-compatible constants and distinct transient memory failure status."
+        }
+      ]
+    },
+    {
+      "name": "Zstd",
+      "role": "Statically compiled zstd codec used by SPZCodec; source selection includes compression because SPZ source references both pack and unpack symbols.",
+      "upstream": {
+        "repository": "https://github.com/facebook/zstd",
+        "tag": "v1.5.7",
+        "commit": "f8745da6ff1ad1e7bab384bd1f9d742439278e99",
+        "archiveURL": "https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz",
+        "archiveSha256": "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3",
+        "tagURL": "https://github.com/facebook/zstd/releases/tag/v1.5.7"
+      },
+      "buildSelection": {
+        "sourceDirectories": [
+          "lib/common",
+          "lib/compress",
+          "lib/decompress"
+        ],
+        "excluded": [
+          "lib/dictBuilder",
+          "lib/legacy",
+          "lib/deprecated",
+          "lib/decompress/huf_decompress_amd64.S"
+        ],
+        "defines": {
+          "ZSTD_LEGACY_SUPPORT": "0",
+          "ZSTD_DISABLE_ASM": true
+        },
+        "ZSTD_MULTITHREAD": false,
+        "publicHeaders": [
+          "zstd.h",
+          "zstd_errors.h"
+        ],
+        "systemLibraries": [
+          "z"
+        ]
+      },
+      "licensePath": "ThirdParty/MetalSplatter/Zstd/LICENSE",
+      "license": "BSD-3-Clause option of upstream dual BSD/GPL-2.0 licensing",
+      "licenseSha256": "7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8",
+      "files": [
+        {
+          "path": "Zstd/include/zstd.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/zstd.h",
+          "sha256": "9b4bc8245565c98ccfc61c07749928b57e7c0f6fddb0530c4f6aa1971893d88b"
+        },
+        {
+          "path": "Zstd/include/zstd_errors.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/zstd_errors.h",
+          "sha256": "66a8c3f71d12ea6e797e4f622f31f3f8f81c41b36f48cad4f5de7d8bfb6aac0a"
+        },
+        {
+          "path": "Zstd/lib/common/allocations.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/common/allocations.h",
+          "sha256": "6a718e8edaca112abdc0bdfa7de67edefaa44c8d9e514b79672ab58ab3a9118a"
+        },
+        {
+          "path": "Zstd/lib/common/bits.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/common/bits.h",
+          "sha256": "5bb7693a35d7ce03f8715c0b1e237062285e052250fdd34f72f38e7e92365090"
+        },
+        {
+          "path": "Zstd/lib/common/bitstream.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/common/bitstream.h",
+          "sha256": "a9461685c9add6f609078acc950a08db4c02e6e6a849d550f45182ba2ae38556"
+        },
+        {
+          "path": "Zstd/lib/common/compiler.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/common/compiler.h",
+          "sha256": "d19829705d8039437ffba873df2b58d20d7b876d58da479121d2e515df55cbf7"
+        },
+        {
+          "path": "Zstd/lib/common/cpu.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/common/cpu.h",
+          "sha256": "23d520b536a6f23114e66549d03a967b1f24b15560c5b1ebd47ee392ccee4a1c"
+        },
+        {
+          "path": "Zstd/lib/common/debug.c",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/common/debug.c",
+          "sha256": "7ab1ea104acf3243fc1cd4e6d2514046f1dfc1101c7c676145c8da080e8c24ca"
+        },
+        {
+          "path": "Zstd/lib/common/debug.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/common/debug.h",
+          "sha256": "8260cd5087b8309679c61b772b535688993c61a675a30481b8ae55b45740ba15"
+        },
+        {
+          "path": "Zstd/lib/common/entropy_common.c",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/common/entropy_common.c",
+          "sha256": "7dfce29c6bc807645b1f0c373dad94bbb49603b175a84e72d1739bf9df65feb8"
+        },
+        {
+          "path": "Zstd/lib/common/error_private.c",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/common/error_private.c",
+          "sha256": "3f5873b2626ca1cdf554b7ec7b04ea0ef296fd0f6882d7fad42448b7e2dbb41c"
+        },
+        {
+          "path": "Zstd/lib/common/error_private.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/common/error_private.h",
+          "sha256": "ae077bb433eb150ee247410a0357f910b9c07be839c6a9abe0b2e6b18ceb716d"
+        },
+        {
+          "path": "Zstd/lib/common/fse.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/common/fse.h",
+          "sha256": "5235ce1e512bf80204d013b1f4cecd776fdaa9effddb48308bce08f6d0b84499"
+        },
+        {
+          "path": "Zstd/lib/common/fse_decompress.c",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/common/fse_decompress.c",
+          "sha256": "84eba7030a036b36363a5108e760428ce549f1a833bec6464dc755f6ed51a6fb"
+        },
+        {
+          "path": "Zstd/lib/common/huf.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/common/huf.h",
+          "sha256": "9a83d899c8c9bf03389d482562090ec2443bc0f87f27864a2b891b180333f2d4"
+        },
+        {
+          "path": "Zstd/lib/common/mem.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/common/mem.h",
+          "sha256": "4dd5fe76fa30a020cd4b3af3134ae143920300a1fe54baac1a5da73297e66783"
+        },
+        {
+          "path": "Zstd/lib/common/pool.c",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/common/pool.c",
+          "sha256": "9431e26cf7ca46ffb878f17df31198046664d592ae208dfbe3715e82b87af79d"
+        },
+        {
+          "path": "Zstd/lib/common/pool.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/common/pool.h",
+          "sha256": "bca19a2408e85f31bad3a13f205de92ac26ecda0c5af96fdd7f213ce03d9fc78"
+        },
+        {
+          "path": "Zstd/lib/common/portability_macros.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/common/portability_macros.h",
+          "sha256": "75e2b43968b70decc6bd17876833be04894035594ddc1e745cd6b70be8265637"
+        },
+        {
+          "path": "Zstd/lib/common/threading.c",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/common/threading.c",
+          "sha256": "50448323b46a8e1bde042ee88ec44fcfc646f3d4aeba8a06be54d26a710ed78d"
+        },
+        {
+          "path": "Zstd/lib/common/threading.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/common/threading.h",
+          "sha256": "9ca63027ea64046acacccbe056a414d37ea7ea428ce299fe08abe53c204c5c65"
+        },
+        {
+          "path": "Zstd/lib/common/xxhash.c",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/common/xxhash.c",
+          "sha256": "8444d064922f434b67b708a987981aa21dfeece735b48c82d31f7027d0ccef03"
+        },
+        {
+          "path": "Zstd/lib/common/xxhash.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/common/xxhash.h",
+          "sha256": "8cb837b21a8fe9a6b9dbcd0961ab16e733bfcbfa9e003f3a496ce07ae80aa8ee"
+        },
+        {
+          "path": "Zstd/lib/common/zstd_common.c",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/common/zstd_common.c",
+          "sha256": "f49eb8023a90d3de925373bd9ee0d36ed46b26c529840b64220397446cd73795"
+        },
+        {
+          "path": "Zstd/lib/common/zstd_deps.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/common/zstd_deps.h",
+          "sha256": "9c77ea7d0afa8d5c868a7839e178a446a82d88eb75fd56f2fd7d9d96c5ab7c11"
+        },
+        {
+          "path": "Zstd/lib/common/zstd_internal.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/common/zstd_internal.h",
+          "sha256": "ad3d95ce2b81a8c5c6b00cfe6323d8e80cacb690d3b5883725cd0d939f4f576f"
+        },
+        {
+          "path": "Zstd/lib/common/zstd_trace.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/common/zstd_trace.h",
+          "sha256": "17f6daa4c7e97055cd1ed7bcf4d9241a4e79b465f083c5d732fda1df2f0be11e"
+        },
+        {
+          "path": "Zstd/lib/compress/clevels.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/compress/clevels.h",
+          "sha256": "d764daa89b7a636d26fe96ff3536c5075e9867fb5dddbf8c9d57023a8ff4a155"
+        },
+        {
+          "path": "Zstd/lib/compress/fse_compress.c",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/compress/fse_compress.c",
+          "sha256": "5070807a489757b87c1e1f50332b099e8ffe22971228218111eef64d3321ae82"
+        },
+        {
+          "path": "Zstd/lib/compress/hist.c",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/compress/hist.c",
+          "sha256": "1a613082642b9cabdeecd3b5929f7230cbb2f8344a28f5010f3aec12cb647ab8"
+        },
+        {
+          "path": "Zstd/lib/compress/hist.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/compress/hist.h",
+          "sha256": "9e3363e69d5fa35c1f6e8d2970c6c2453c06fd8a8ab3cc516a14c77d07cdea35"
+        },
+        {
+          "path": "Zstd/lib/compress/huf_compress.c",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/compress/huf_compress.c",
+          "sha256": "0be78471f5175e49bbacb898d8b107bb8f7e13adc84780e0625be5861f016086"
+        },
+        {
+          "path": "Zstd/lib/compress/zstd_compress.c",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/compress/zstd_compress.c",
+          "sha256": "10c315ae609d49b2fc431521aa95908086e69fd917991c5ed9a875af3d1208e8"
+        },
+        {
+          "path": "Zstd/lib/compress/zstd_compress_internal.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/compress/zstd_compress_internal.h",
+          "sha256": "ab7754413cef565da559bda7eb738bc2b3708c48877cb9ec37aff767d32c57d1"
+        },
+        {
+          "path": "Zstd/lib/compress/zstd_compress_literals.c",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/compress/zstd_compress_literals.c",
+          "sha256": "a8f25f1bd4c0d2d9dda3355d2103c9dfbd0b7056bfd373e29e923662bfea5596"
+        },
+        {
+          "path": "Zstd/lib/compress/zstd_compress_literals.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/compress/zstd_compress_literals.h",
+          "sha256": "02270cd6bc060279217861776a53adb67f8d7e54f47f59d2a4ddcef2e705fe2d"
+        },
+        {
+          "path": "Zstd/lib/compress/zstd_compress_sequences.c",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/compress/zstd_compress_sequences.c",
+          "sha256": "3f4334c19ed770c4007bc12df4098026d4eb1a6fbebfbf36df58054e7babc3e9"
+        },
+        {
+          "path": "Zstd/lib/compress/zstd_compress_sequences.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/compress/zstd_compress_sequences.h",
+          "sha256": "361d108d7d452ed26f0ae4b39964f8e62166ed91d03347a5229e5d228734efc8"
+        },
+        {
+          "path": "Zstd/lib/compress/zstd_compress_superblock.c",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/compress/zstd_compress_superblock.c",
+          "sha256": "dd62ed79ee1feec78b2e5bfc63417ccbdcda426f4220d112b0fcd8a9d0c7e667"
+        },
+        {
+          "path": "Zstd/lib/compress/zstd_compress_superblock.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/compress/zstd_compress_superblock.h",
+          "sha256": "6b097999ea1d91776ca5a12e5ee02c1ed15edfcd31ba07b9ada94b0955195677"
+        },
+        {
+          "path": "Zstd/lib/compress/zstd_cwksp.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/compress/zstd_cwksp.h",
+          "sha256": "ed77c2739b18b9800b97785262526a1dd4f385311ca5c2caa20b6f2a35f3735d"
+        },
+        {
+          "path": "Zstd/lib/compress/zstd_double_fast.c",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/compress/zstd_double_fast.c",
+          "sha256": "9f6d003c2fe1208737bec685910324220424ba47d0323fa30d9d5f53c50e91da"
+        },
+        {
+          "path": "Zstd/lib/compress/zstd_double_fast.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/compress/zstd_double_fast.h",
+          "sha256": "d9c29c9c004f572532265e12af78d5949c0908f4ef0bb0158977bcf80e1cf92b"
+        },
+        {
+          "path": "Zstd/lib/compress/zstd_fast.c",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/compress/zstd_fast.c",
+          "sha256": "8037320f321836652e73ab6cbf7b8f1f4c97cef38835ac6b4aaf0af716aa398d"
+        },
+        {
+          "path": "Zstd/lib/compress/zstd_fast.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/compress/zstd_fast.h",
+          "sha256": "dffdf43fae7ee10a2acc04e6a5eaaf03f7d3572898117a06c330d647eed5591d"
+        },
+        {
+          "path": "Zstd/lib/compress/zstd_lazy.c",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/compress/zstd_lazy.c",
+          "sha256": "dd6ccf357165dc8cb574ea56a34ff1db57b7b31728b32103d0c6b72319fd45b1"
+        },
+        {
+          "path": "Zstd/lib/compress/zstd_lazy.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/compress/zstd_lazy.h",
+          "sha256": "6f13007fbd6824058a73b097960446defe265e33b22c7c6dc2304dcf53998bbf"
+        },
+        {
+          "path": "Zstd/lib/compress/zstd_ldm.c",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/compress/zstd_ldm.c",
+          "sha256": "4a2bef3612ae4a9e15a78a55541a152091fa8ba160410db24d495bd6dd57249e"
+        },
+        {
+          "path": "Zstd/lib/compress/zstd_ldm.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/compress/zstd_ldm.h",
+          "sha256": "bd0cb86041d3a72fd7846e141a41aadae229c8e331a2117df7f6b70a1b4cb08c"
+        },
+        {
+          "path": "Zstd/lib/compress/zstd_ldm_geartab.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/compress/zstd_ldm_geartab.h",
+          "sha256": "7285ac8ba1f0fa57a8cd8158bd427ded4e70e32a58e73b57c420b83a76e5e6e3"
+        },
+        {
+          "path": "Zstd/lib/compress/zstd_opt.c",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/compress/zstd_opt.c",
+          "sha256": "625936ee3fb02d789abb894c1fbc2918ee47582434094c963b630da13532c876"
+        },
+        {
+          "path": "Zstd/lib/compress/zstd_opt.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/compress/zstd_opt.h",
+          "sha256": "9b677efbae28909034d3c24f37dc5c4295d267cf477bf04e14653579f90d8b6e"
+        },
+        {
+          "path": "Zstd/lib/compress/zstd_preSplit.c",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/compress/zstd_preSplit.c",
+          "sha256": "8d7da15de31318ebb7dfe2f2e2c79f05b0d0563dcb92d4525814d05a279d0d64"
+        },
+        {
+          "path": "Zstd/lib/compress/zstd_preSplit.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/compress/zstd_preSplit.h",
+          "sha256": "910facb2e3442e42a6952c514223c4502d95ed957bf7dc73982b3b03785b361b"
+        },
+        {
+          "path": "Zstd/lib/compress/zstdmt_compress.c",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/compress/zstdmt_compress.c",
+          "sha256": "c83db699b4041bf4db89c5558db490dd295635f1eeefd60b643fbc862bbac7b5"
+        },
+        {
+          "path": "Zstd/lib/compress/zstdmt_compress.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/compress/zstdmt_compress.h",
+          "sha256": "033fb25d96b4295c3d0158edf4d1bd4067f42aac39427706754e6c034b20f80f"
+        },
+        {
+          "path": "Zstd/lib/decompress/huf_decompress.c",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/decompress/huf_decompress.c",
+          "sha256": "710a88d877d5dc5c83a4f839392996f337ec81cf38006c4a5be6042de5b54828"
+        },
+        {
+          "path": "Zstd/lib/decompress/zstd_ddict.c",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/decompress/zstd_ddict.c",
+          "sha256": "38bf812283d61f4cd1f6aea30f84b43317418257c4e6fc198b09b436bd484397"
+        },
+        {
+          "path": "Zstd/lib/decompress/zstd_ddict.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/decompress/zstd_ddict.h",
+          "sha256": "a97a250fd2f956e3ae419ddde68ae1f9fe4025bc0373254058d31bbd352fa71c"
+        },
+        {
+          "path": "Zstd/lib/decompress/zstd_decompress.c",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/decompress/zstd_decompress.c",
+          "sha256": "029580818b7e9cd38d9d07c63516b00ceaa943ffcfbd099fc5ccbe3628fa362f"
+        },
+        {
+          "path": "Zstd/lib/decompress/zstd_decompress_block.c",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/decompress/zstd_decompress_block.c",
+          "sha256": "9cb8bcb07aeb87e4717a9c8a86d20832dc525dde2c1b72efdaaab7c937f43b87"
+        },
+        {
+          "path": "Zstd/lib/decompress/zstd_decompress_block.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/decompress/zstd_decompress_block.h",
+          "sha256": "62ee0c6ae3f7353020538397f436b59743da8acb922068841b346f480f7078ac"
+        },
+        {
+          "path": "Zstd/lib/decompress/zstd_decompress_internal.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/decompress/zstd_decompress_internal.h",
+          "sha256": "73217b49a644c0fcf567b70677cae31449ba9f50a235ef3b681001c3f36dc56d"
+        },
+        {
+          "path": "Zstd/lib/zstd.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/zstd.h",
+          "sha256": "9b4bc8245565c98ccfc61c07749928b57e7c0f6fddb0530c4f6aa1971893d88b"
+        },
+        {
+          "path": "Zstd/lib/zstd_errors.h",
+          "upstream": "https://github.com/facebook/zstd/blob/v1.5.7/lib/zstd_errors.h",
+          "sha256": "66a8c3f71d12ea6e797e4f622f31f3f8f81c41b36f48cad4f5de7d8bfb6aac0a"
+        }
+      ]
+    }
+  ],
+  "packageRoot": "ThirdParty/MetalSplatter",
+  "filePathsRelativeTo": "packageRoot",
+  "validation": {
+    "checks": [
+      "swift package dump-package (manifest parsing only)",
+      "SHA-256 verification of all recorded vendored files and license files",
+      "SPZ bridge vendoring diff reviewed; include paths and Swift-importable constant declarations recorded"
+    ],
+    "buildsOrTestsRun": false,
+    "platformScope": "Current EasySplat product is macOS 15. The package also advertises iOS 17, macOS 14, and visionOS 1; those targets were not built or verified."
+  }
+}
