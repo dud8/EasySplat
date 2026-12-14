@@ -1,0 +1,843 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -150,6 +150,12 @@
+         MSPLAT_ENABLE_RASTER_TEST_HOOKS
+     )
+     add_dependencies(msplat_core_raster_tests metallib)
++    add_executable(msplat_production_tile8k_tests tests/production_tile8k_tests.mm)
++    target_link_libraries(msplat_production_tile8k_tests PRIVATE msplat_core_raster_tests pthread)
++    target_compile_definitions(msplat_production_tile8k_tests PRIVATE
++        USE_MPS MSPLAT_ENABLE_RASTER_TEST_HOOKS
++    )
++    add_dependencies(msplat_production_tile8k_tests metallib)
+     add_executable(msplat_raster_tests tests/msplat_raster_tests.cpp)
+     target_link_libraries(msplat_raster_tests PRIVATE msplat_core_raster_tests pthread)
+     target_compile_definitions(msplat_raster_tests PRIVATE
+diff --git a/core/metal/msplat_metal.metal b/core/metal/msplat_metal.metal
+--- a/core/metal/msplat_metal.metal
++++ b/core/metal/msplat_metal.metal
+@@ -2849,19 +2849,12 @@
+ // Eliminates count→prefix_sum→scatter pipeline (3 dispatches + 3 barriers saved).
+ 
+ #define SORT_TG_SIZE 256
+-// Held at 2048. Raising it is tempting - at 2048 the fast path overflows on nearly
+-// every frame of the mip-NeRF 360 scenes (26,271 exact-raster fallbacks in 30,000
+-// iterations) and each overflow forces a full exact re-render - but 2048 is the
+-// ceiling in practice. The per-tile bitonic sort holds MAX_TILE_ELEMS 8-byte keys in
+-// threadgroup memory against a 32 KB device limit, and Metal GPU Validation (which the
+-// required native CI gate enables) instruments that allocation, so 4096 reports 64 KB
+-// and fails pipeline creation. Reducing fallbacks needs a different mechanism:
+-// smaller tiles, counted/compacted storage, or a sort that does not stage the whole
+-// tile in threadgroup memory.
++// Keep shared sorting at 16 KiB; larger tiles merge sorted runs in device memory.
+ #define MAX_TILE_ELEMS 2048
++#define FAST_TILE_ELEMS 8192
+ 
+ // Scatter each gaussian's intersections directly into pre-allocated per-tile bins.
+-// Each tile gets MAX_TILE_ELEMS slots. Per-tile atomics track fill count.
++// Each tile gets FAST_TILE_ELEMS slots. Per-tile atomics track fill count.
+ kernel void scatter_to_prealloc_bins_kernel(
+     constant uint& num_points               [[buffer(0)]],
+     constant float* xys                     [[buffer(1)]],
+@@ -2910,13 +2903,13 @@
+         for (uint j = span_begin; j < span_end; j++) {
+             uint tile_id = i * tile_bounds.x + j;
+             uint pos = atomic_fetch_add_explicit(&scatter_counters[tile_id], 1u, memory_order_relaxed);
+-            if (pos >= MAX_TILE_ELEMS) {
+-                // Clamp counter so prefix_sum sees at most MAX_TILE_ELEMS
+-                atomic_store_explicit(&scatter_counters[tile_id], MAX_TILE_ELEMS, memory_order_relaxed);
++            if (pos >= FAST_TILE_ELEMS) {
++                // Clamp counter so prefix_sum sees at most FAST_TILE_ELEMS
++                atomic_store_explicit(&scatter_counters[tile_id], FAST_TILE_ELEMS, memory_order_relaxed);
+                 atomic_store_explicit(overflow_flag, 1u, memory_order_relaxed);
+                 continue;
+             }
+-            prealloc_bins[(uint64_t)tile_id * MAX_TILE_ELEMS + pos] = ((uint64_t)depth_bits << 32) | (uint64_t)idx;
++            prealloc_bins[(uint64_t)tile_id * FAST_TILE_ELEMS + pos] = ((uint64_t)depth_bits << 32) | (uint64_t)idx;
+         }
+     }
+ }
+@@ -2927,7 +2920,7 @@
+ kernel void bitonic_sort_per_tile_kernel(
+     constant int* tile_offsets          [[buffer(0)]],
+     constant int* tile_counts_in        [[buffer(1)]],
+-    constant uint64_t* prealloc_bins    [[buffer(2)]],
++    device uint64_t* prealloc_bins    [[buffer(2)]],
+     device int32_t* gaussian_ids_out    [[buffer(3)]],
+     constant uint& num_tiles            [[buffer(4)]],
+     // Pack buffers (fused sort+pack: eliminates separate pack dispatch)
+@@ -2946,63 +2939,121 @@
+ ) {
+     if (tg_id >= num_tiles) return;
+ 
+-    int count_raw = tile_counts_in[tg_id];
+-    int count = min(count_raw, MAX_TILE_ELEMS);
+-    int end = tile_offsets[tg_id];
+-    int start = end - count;
+-
+-    if (start < 0 || end < start || (uint)end > output_capacity) {
++    const int count_raw = tile_counts_in[tg_id];
++    const int count = clamp(count_raw, 0, FAST_TILE_ELEMS);
++    const int end = tile_offsets[tg_id];
++    if (count_raw < 0 || count_raw > FAST_TILE_ELEMS ||
++        end < count || uint(end) > output_capacity) {
+         if (tid == 0) {
+             write_packed_int2(tile_bins, tg_id, int2(0));
+             atomic_store_explicit(overflow_flag, 1u, memory_order_relaxed);
+         }
+         return;
+     }
+-
+-    // Write tile_bins for rasterizer
+-    if (tid == 0) {
+-        write_packed_int2(tile_bins, tg_id, int2(start, end));
+-    }
+-
+-    if (count == 0) return;
+-
+-    // Round up to next power of 2
+-    int n = 1;
+-    while (n < count) n <<= 1;
+-
++    if (count == 0) {
++        if (tid == 0) write_packed_int2(tile_bins, tg_id, int2(0));
++        return;
++    }
++    const int start = end - count;
++    if (tid == 0) write_packed_int2(tile_bins, tg_id, int2(start, end));
+     threadgroup uint64_t data[MAX_TILE_ELEMS];
+-
+-    // Load from pre-allocated bins
+-    uint64_t bin_base = (uint64_t)tg_id * MAX_TILE_ELEMS;
+-    for (int i = (int)tid; i < n; i += SORT_TG_SIZE) {
+-        data[i] = (i < count) ? prealloc_bins[bin_base + i] : 0xFFFFFFFFFFFFFFFFULL;
+-    }
+-    threadgroup_barrier(mem_flags::mem_threadgroup);
+-
+-    // Bitonic sort (ascending on uint64 — depth in upper 32 bits)
+-    for (int k = 2; k <= n; k <<= 1) {
+-        for (int j = k >> 1; j > 0; j >>= 1) {
+-            for (int i = (int)tid; i < (n >> 1); i += SORT_TG_SIZE) {
+-                int pos = 2 * i - (i & (j - 1));
+-                int partner = pos ^ j;
+-                bool ascending = ((pos & k) == 0);
+-                uint64_t a = data[pos];
+-                uint64_t b = data[partner];
+-                if ((a > b) == ascending) {
+-                    data[pos] = b;
+-                    data[partner] = a;
++    if (count <= MAX_TILE_ELEMS) {
++        // Round up to next power of 2
++        int n = 1;
++        while (n < count) n <<= 1;
++
++        // Load from pre-allocated bins
++        uint64_t bin_base = (uint64_t)tg_id * FAST_TILE_ELEMS;
++        for (int i = (int)tid; i < n; i += SORT_TG_SIZE) {
++            data[i] = (i < count) ? prealloc_bins[bin_base + i] : 0xFFFFFFFFFFFFFFFFULL;
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        // Bitonic sort (ascending on uint64 — depth in upper 32 bits)
++        for (int k = 2; k <= n; k <<= 1) {
++            for (int j = k >> 1; j > 0; j >>= 1) {
++                for (int i = (int)tid; i < (n >> 1); i += SORT_TG_SIZE) {
++                    int pos = 2 * i - (i & (j - 1));
++                    int partner = pos ^ j;
++                    bool ascending = ((pos & k) == 0);
++                    uint64_t a = data[pos];
++                    uint64_t b = data[partner];
++                    if ((a > b) == ascending) {
++                        data[pos] = b;
++                        data[partner] = a;
++                    }
+                 }
++                threadgroup_barrier(mem_flags::mem_threadgroup);
+             }
+-            threadgroup_barrier(mem_flags::mem_threadgroup);
+-        }
+-    }
+-
+-    // Fused sort+pack: extract gaussian IDs, read per-gaussian data, write packed buffers
+-    for (int i = (int)tid; i < count; i += SORT_TG_SIZE) {
+-        int32_t g_id = (int32_t)(data[i] & 0xFFFFFFFF);
+-        int global_idx = start + i;
++        }
++
++        // Fused sort+pack: extract gaussian IDs, read per-gaussian data, write packed buffers
++        for (int i = (int)tid; i < count; i += SORT_TG_SIZE) {
++            int32_t g_id = (int32_t)(data[i] & 0xFFFFFFFF);
++            int global_idx = start + i;
++            gaussian_ids_out[global_idx] = g_id;
++            float2 xy = read_packed_float2(xys, g_id);
++            float opac = 1.f / (1.f + exp(-opacities[g_id]));
++            write_packed_float3(packed_xy_opac, global_idx, {xy.x, xy.y, opac});
++            write_packed_float3(packed_conic, global_idx, read_packed_float3(conics, g_id));
++            write_packed_float3(packed_rgb, global_idx, read_packed_float3(colors, g_id));
++        }
++        return;
++    }
++
++    const uint64_t bin_base = uint64_t(tg_id) * FAST_TILE_ELEMS;
++    for (int chunk = 0; chunk < count; chunk += MAX_TILE_ELEMS) {
++        const int length = min(count - chunk, MAX_TILE_ELEMS);
++        int n = 1;
++        while (n < length) n <<= 1;
++        for (int i = int(tid); i < n; i += SORT_TG_SIZE) {
++            data[i] = i < length ? prealloc_bins[bin_base + chunk + i]
++                                : 0xFFFFFFFFFFFFFFFFULL;
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        for (int k = 2; k <= n; k <<= 1) {
++            for (int j = k >> 1; j > 0; j >>= 1) {
++                for (int i = int(tid); i < (n >> 1); i += SORT_TG_SIZE) {
++                    const int pos = 2 * i - (i & (j - 1));
++                    const int partner = pos ^ j;
++                    const bool ascending = (pos & k) == 0;
++                    const uint64_t a = data[pos];
++                    const uint64_t b = data[partner];
++                    if ((a > b) == ascending) {
++                        data[pos] = b;
++                        data[partner] = a;
++                    }
++                }
++                threadgroup_barrier(mem_flags::mem_threadgroup);
++            }
++        }
++        for (int i = int(tid); i < length; i += SORT_TG_SIZE) {
++            prealloc_bins[bin_base + chunk + i] = data[i];
++        }
++        // Complete shared reads before reuse and publish all sorted device runs.
++        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
++    }
++    for (int i = int(tid); i < count; i += SORT_TG_SIZE) {
++        const uint64_t key = prealloc_bins[bin_base + i];
++        const int own_run = i / MAX_TILE_ELEMS;
++        int rank = i % MAX_TILE_ELEMS;
++        for (int run = 0; run * MAX_TILE_ELEMS < count; ++run) {
++            if (run == own_run) continue;
++            const int base = run * MAX_TILE_ELEMS;
++            int lo = 0;
++            int hi = min(count - base, MAX_TILE_ELEMS);
++            while (lo < hi) {
++                const int mid = lo + (hi - lo) / 2;
++                if (prealloc_bins[bin_base + base + mid] < key) lo = mid + 1;
++                else hi = mid;
++            }
++            rank += lo;
++        }
++        // The depth/ID key is unique within each tile, so ranks cannot collide.
++        const int32_t g_id = int32_t(key & 0xFFFFFFFF);
++        const int global_idx = start + rank;
+         gaussian_ids_out[global_idx] = g_id;
+-        float2 xy = read_packed_float2(xys, g_id);
++        const float2 xy = read_packed_float2(xys, g_id);
+         float opac = 1.f / (1.f + exp(-opacities[g_id]));
+         write_packed_float3(packed_xy_opac, global_idx, {xy.x, xy.y, opac});
+         write_packed_float3(packed_conic, global_idx, read_packed_float3(conics, g_id));
+@@ -3244,7 +3295,7 @@
+ 
+     int my_sum = 0;
+     for (uint i = start; i < end; i++) {
+-        my_sum += clamp(input[i], 0, MAX_TILE_ELEMS);
++        my_sum += clamp(input[i], 0, FAST_TILE_ELEMS);
+     }
+ 
+     // Phase 2: Two-level parallel prefix sum using SIMD
+@@ -3276,7 +3327,7 @@
+     // Phase 3: Each thread writes inclusive prefix sum for its chunk
+     int running = my_prefix;
+     for (uint i = start; i < end; i++) {
+-        running += clamp(input[i], 0, MAX_TILE_ELEMS);
++        running += clamp(input[i], 0, FAST_TILE_ELEMS);
+         output[i] = running;
+     }
+ }
+diff --git a/core/metal/msplat_metal.mm b/core/metal/msplat_metal.mm
+--- a/core/metal/msplat_metal.mm
++++ b/core/metal/msplat_metal.mm
+@@ -761,6 +761,7 @@
+ #define RAST_BLOCK_X 8
+ #define RAST_BLOCK_Y 8
+ static constexpr int64_t kMaxTileElements = 2048;  // must match MAX_TILE_ELEMS
++static constexpr int64_t kFastTileElements = 8192;  // must match FAST_TILE_ELEMS
+ static constexpr uint32_t kRasterStatFallbackCount = 0;
+ static constexpr uint32_t kRasterStatDroppedCount = 1;
+ static constexpr uint32_t kRasterStatLatestIntersectionCount = 2;
+@@ -998,7 +999,7 @@
+ 
+     // Tile-local sorting buffers
+     MTensor tile_offsets, tile_scatter_counters;
+-    MTensor prealloc_bins;  // [num_tiles × MAX_TILE_ELEMS] uint64 — pre-allocated per-tile bins
++    MTensor prealloc_bins;  // [num_tiles × FAST_TILE_ELEMS] uint64 — pre-allocated per-tile bins
+ 
+     // Exact global radix fallback. The A values reuse gaussian_ids; the exact
+     // keys and B ping-pong buffers are separate from the tile-local fast bins.
+@@ -1025,6 +1026,10 @@
+ 
+     void ensure_forward(int np, int64_t cap, int ih, int iw, int nt,
+                         id<MTLDevice> dev) {
++        if (nt <= 0 || nt > std::numeric_limits<int32_t>::max() / kFastTileElements ||
++            cap <= 0 || cap > std::numeric_limits<int32_t>::max()) {
++            throw std::invalid_argument("msplat: fast raster exceeds signed index range");
++        }
+         if (np != fwd_num_points) {
+             reserve_raster_allocation(dev, {
+                 {{np, 2}, DType::Float32}, {{np}, DType::Float32},
+@@ -1073,13 +1078,13 @@
+         if (nt != num_tiles) {
+             reserve_raster_allocation(dev, {
+                 {{nt, 2}, DType::Int32}, {{nt}, DType::Int32},
+-                {{nt}, DType::Int32}, {{(int64_t)nt * kMaxTileElements}, DType::Int64},
++                {{nt}, DType::Int32}, {{(int64_t)nt * kFastTileElements}, DType::Int64},
+             });
+             num_tiles = nt;
+             tile_bins = mtensor_empty(dev, {nt, 2}, DType::Int32);
+             tile_offsets = mtensor_empty(dev, {nt}, DType::Int32);
+             tile_scatter_counters = mtensor_empty(dev, {nt}, DType::Int32);
+-            prealloc_bins = mtensor_empty(dev, {(int64_t)nt * kMaxTileElements}, DType::Int64);
++            prealloc_bins = mtensor_empty(dev, {(int64_t)nt * kFastTileElements}, DType::Int64);
+         }
+         if (!loss_sum.defined()) {
+             reserve_raster_allocation(dev, {{{1}, DType::Float32}});
+@@ -1645,7 +1650,7 @@
+ }
+ 
+ uint64_t msplat_max_tile_elements(void) {
+-    return static_cast<uint64_t>(kMaxTileElements);
++    return static_cast<uint64_t>(kFastTileElements);
+ }
+ 
+ void msplat_set_raster_memory_budget_bytes(uint64_t budget_bytes) {
+@@ -2562,7 +2567,8 @@
+         num_tiles,
+         ctx->device
+     );
+-    const uint32_t capacity_u32 = static_cast<uint32_t>(g_tcache.packed_capacity);
++    // Packed-total overflow must still execute exact after growth for durable metrics.
++    const uint32_t capacity_u32 = minimumPackedCapacity;
+     const uint32_t exact_capacity_u32 = static_cast<uint32_t>(std::min<uint64_t>(
+         static_cast<uint64_t>(g_tcache.exact_capacity),
+         g_exact_execution_capacity_for_testing == 0
+@@ -2610,8 +2616,8 @@
+             fprintf(stderr, "  SH degree:      %u (bases: %u)\n", degree, (degree + 1) * (degree + 1));
+             fprintf(stderr, "  features_rest:  [%lld x %lld x %lld]\n",
+                 (long long)features_rest.size(0), (long long)features_rest.size(1), (long long)features_rest.size(2));
+-            fprintf(stderr, "  sort:           tile-local (bitonic, max 2048/tile)\n");
+-            fprintf(stderr, "  sort buffer:    %.1f MB (sort_pairs)\n", (double)capacity_u32 * 8.0 / 1e6);
++            fprintf(stderr, "  sort:           tile-local (2048-key chunks, max 8192/tile)\n");
++            fprintf(stderr, "  sort buffer:    %.1f MB (sort_pairs)\n", (double)g_tcache.prealloc_bins.nbytes() / 1e6);
+             fprintf(stderr, "  opacities:      [%lld]\n", (long long)opacities.size(0));
+             fprintf(stderr, "===========================\n\n");
+     }
+@@ -2971,7 +2977,8 @@
+         ctx->device
+     );
+     g_tcache.ensure_backward(num_points, ctx->device);
+-    const uint32_t capacity_u32 = static_cast<uint32_t>(g_tcache.packed_capacity);
++    // Packed-total overflow must still execute exact after growth for durable metrics.
++    const uint32_t capacity_u32 = minimumPackedCapacity;
+     const uint32_t exact_capacity_u32 = static_cast<uint32_t>(std::min<uint64_t>(
+         static_cast<uint64_t>(g_tcache.exact_capacity),
+         g_exact_execution_capacity_for_testing == 0
+diff --git a/tests/production_tile8k_tests.mm b/tests/production_tile8k_tests.mm
+new file mode 100644
+--- /dev/null
++++ b/tests/production_tile8k_tests.mm
+@@ -0,0 +1,495 @@
++// Modified by the EasySplat project in 2026 from msplat 1.1.3.
++// Licensed under Apache-2.0; see Tools/MsplatNative/NOTICE.md.
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++#include <iostream>
++#include <limits>
++#include <numeric>
++#include <stdexcept>
++#include <vector>
++#include "bindings.h"
++// Keep cache inspection inside this test target; export no additional native API.
++#include "../core/metal/msplat_metal.mm"
++#include "model.hpp"
++
++extern "C" void msplat_set_metallib_path(const char *path);
++
++namespace {
++void require(bool ok, const char *message) {
++    if (!ok) throw std::runtime_error(message);
++}
++struct SortSnapshot {
++    std::vector<int32_t> gaussian_ids, tile_bins;
++    std::vector<float> xy_opacity, conic, rgb;
++    uint64_t staging_bytes = 0;
++};
++
++id<MTLComputePipelineState> pipeline(id<MTLDevice> device, id<MTLLibrary> library,
++                                    NSString *name) {
++    NSError *error = nil;
++    id<MTLFunction> function = [library newFunctionWithName:name];
++    require(function != nil, "fixture kernel is missing");
++    id<MTLComputePipelineState> result = [device
++        newComputePipelineStateWithFunction:function error:&error];
++    [function release];
++    require(result != nil, "fixture pipeline creation failed");
++    return result;
++}
++id<MTLLibrary> library(id<MTLDevice> device, const char *path) {
++    NSError *error = nil;
++    id<MTLLibrary> result = [device newLibraryWithURL:
++        [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]] error:&error];
++    require(result != nil, "fixture metallib load failed");
++    return result;
++}
++void finish(id<MTLCommandBuffer> command) {
++    [command commit];
++    [command waitUntilCompleted];
++    require(command.status == MTLCommandBufferStatusCompleted, "fixture GPU command failed");
++}
++id<MTLBuffer> buffer(id<MTLDevice> device, size_t bytes) {
++    id<MTLBuffer> result = [device newBufferWithLength:std::max<size_t>(bytes, 4)
++        options:MTLResourceStorageModeShared];
++    require(result != nil, "fixture allocation failed");
++    std::memset(result.contents, 0, result.length);
++    return result;
++}
++template<typename T> void scalar(id<MTLComputeCommandEncoder> encoder,
++                                 const T &value, NSUInteger index) {
++    [encoder setBytes:&value length:sizeof(value) atIndex:index];
++}
++template<typename T> bool bitwise(const std::vector<T> &a, const std::vector<T> &b) {
++    return a.size() == b.size() &&
++        (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0);
++}
++void same(const SortSnapshot &a, const SortSnapshot &b) {
++    require(a.gaussian_ids == b.gaussian_ids && a.tile_bins == b.tile_bins &&
++        bitwise(a.xy_opacity, b.xy_opacity) && bitwise(a.conic, b.conic) &&
++        bitwise(a.rgb, b.rgb), "sort IDs, bins or packed attributes differ bitwise");
++}
++
++SortSnapshot sortCase(id<MTLDevice> device, id<MTLCommandQueue> queue,
++                               id<MTLComputePipelineState> sort, uint32_t count,
++                               uint32_t stagingCapacity, bool equalDepth,
++                               bool refuseCapacity = false) {
++    const uint32_t outputCapacity = refuseCapacity ? count - 1 : count;
++    const uint32_t tiles = 1;
++    const size_t points = std::max<uint32_t>(count, 1);
++    id<MTLBuffer> offsets = buffer(device, 4), counts = buffer(device, 4);
++    *static_cast<int32_t *>(offsets.contents) = count;
++    *static_cast<int32_t *>(counts.contents) = count;
++    id<MTLBuffer> keys = buffer(device, stagingCapacity * 8);
++    id<MTLBuffer> ids = buffer(device, (points + 2) * 4);
++    id<MTLBuffer> xy = buffer(device, points * 2 * 4);
++    id<MTLBuffer> conic = buffer(device, points * 3 * 4);
++    id<MTLBuffer> rgb = buffer(device, points * 3 * 4);
++    id<MTLBuffer> opacity = buffer(device, points * 4);
++    id<MTLBuffer> packedXY = buffer(device, (points + 2) * 3 * 4);
++    id<MTLBuffer> packedConic = buffer(device, (points + 2) * 3 * 4);
++    id<MTLBuffer> packedRGB = buffer(device, (points + 2) * 3 * 4);
++    id<MTLBuffer> bins = buffer(device, 8), overflow = buffer(device, 4);
++    std::memset(ids.contents, 0xa5, ids.length);
++    for (id<MTLBuffer> packed : {packedXY, packedConic, packedRGB})
++        std::memset(packed.contents, 0xa5, packed.length);
++    auto *key = static_cast<uint64_t *>(keys.contents);
++    auto *xyData = static_cast<float *>(xy.contents);
++    auto *conicData = static_cast<float *>(conic.contents);
++    auto *rgbData = static_cast<float *>(rgb.contents);
++    std::vector<uint64_t> reference;
++    for (uint32_t i = 0; i < count; ++i) {
++        const uint32_t id = count - 1 - i;
++        const uint32_t depth = equalDepth ? 0x40000000u : 0x3f800000u + id % 23;
++        key[i] = uint64_t(depth) << 32 | id;
++        reference.push_back(key[i]);
++        xyData[id * 2] = float(id); xyData[id * 2 + 1] = -float(id);
++        for (int axis = 0; axis < 3; ++axis) {
++            conicData[id * 3 + axis] = float(id * 3 + axis);
++            rgbData[id * 3 + axis] = float(id * 3 + axis + 7);
++        }
++    }
++    std::sort(reference.begin(), reference.end());
++    id<MTLCommandBuffer> command = [queue commandBuffer];
++    id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
++    [encoder setComputePipelineState:sort];
++    std::array<id<MTLBuffer>, 15> buffers = {offsets, counts, keys, ids, nil,
++        xy, conic, rgb, opacity, packedXY, packedConic, packedRGB, bins, nil, overflow};
++    for (NSUInteger index = 0; index < buffers.size(); ++index)
++        if (buffers[index]) [encoder setBuffer:buffers[index] offset:0 atIndex:index];
++    scalar(encoder, tiles, 4); scalar(encoder, outputCapacity, 13);
++    [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1)
++        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
++    [encoder endEncoding]; finish(command);
++    if (refuseCapacity) {
++        require(*static_cast<uint32_t *>(overflow.contents) == 1 &&
++            static_cast<int32_t *>(bins.contents)[0] == 0 &&
++            static_cast<int32_t *>(bins.contents)[1] == 0,
++            "packed capacity refusal did not request exact fallback");
++        for (NSUInteger i = 0; i < ids.length; ++i)
++            require(static_cast<uint8_t *>(ids.contents)[i] == 0xa5,
++                    "capacity refusal wrote IDs");
++        for (id<MTLBuffer> packed : {packedXY, packedConic, packedRGB})
++            for (NSUInteger i = 0; i < packed.length; ++i)
++                require(static_cast<uint8_t *>(packed.contents)[i] == 0xa5,
++                        "capacity refusal wrote packed data");
++    } else {
++        require(*static_cast<uint32_t *>(overflow.contents) == 0,
++                "admitted tile sort requested fallback");
++        require(static_cast<int32_t *>(bins.contents)[0] == 0 &&
++            static_cast<int32_t *>(bins.contents)[1] == int32_t(count), "tile bin range differs");
++        auto *actualIDs = static_cast<int32_t *>(ids.contents);
++        auto *actualXY = static_cast<float *>(packedXY.contents);
++        for (uint32_t i = 0; i < count; ++i) {
++            const uint32_t id = reference[i] & 0xffffffffu;
++            require(actualIDs[i] == int32_t(id), "CPU sorted key ID differs");
++            const float expectedXY[] = {float(id), -float(id), 0.5f};
++            require(std::memcmp(actualXY + i * 3, expectedXY, sizeof(expectedXY)) == 0 &&
++                std::memcmp(static_cast<float *>(packedConic.contents) + i * 3,
++                    conicData + id * 3, 12) == 0 &&
++                std::memcmp(static_cast<float *>(packedRGB.contents) + i * 3,
++                    rgbData + id * 3, 12) == 0, "CPU packed attribute differs bitwise");
++        }
++        for (NSUInteger i = count * 4; i < ids.length; ++i)
++            require(static_cast<uint8_t *>(ids.contents)[i] == 0xa5, "ID tail canary changed");
++        for (id<MTLBuffer> packed : {packedXY, packedConic, packedRGB})
++            for (NSUInteger i = count * 12; i < packed.length; ++i)
++                require(static_cast<uint8_t *>(packed.contents)[i] == 0xa5,
++                        "packed tail canary changed");
++    }
++    SortSnapshot result;
++    if (!refuseCapacity) {
++        auto *idData = static_cast<int32_t *>(ids.contents);
++        result.gaussian_ids.assign(idData, idData + count);
++        auto *binData = static_cast<int32_t *>(bins.contents);
++        result.tile_bins.assign(binData, binData + 2);
++        for (auto field : {std::make_pair(packedXY, &result.xy_opacity),
++                           std::make_pair(packedConic, &result.conic),
++                           std::make_pair(packedRGB, &result.rgb)}) {
++            const float *data = static_cast<float *>(field.first.contents);
++            field.second->assign(data, data + count * 3);
++        }
++    }
++    for (id<MTLBuffer> b : {offsets, counts, keys, ids, xy, conic, rgb, opacity,
++                            packedXY, packedConic, packedRGB, bins, overflow}) [b release];
++    return result;
++}
++
++std::vector<int32_t> prefixCase(id<MTLDevice> device, id<MTLCommandQueue> queue,
++                               id<MTLComputePipelineState> prefix,
++                               const std::vector<int32_t> &counts, int32_t limit) {
++    const uint32_t n = counts.size();
++    id<MTLBuffer> input = buffer(device, n * 4), output = buffer(device, (n + 2) * 4);
++    std::memcpy(input.contents, counts.data(), n * 4);
++    std::memset(output.contents, 0xa5, output.length);
++    id<MTLCommandBuffer> command = [queue commandBuffer];
++    id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
++    [encoder setComputePipelineState:prefix]; scalar(encoder, n, 0);
++    [encoder setBuffer:input offset:0 atIndex:1];
++    [encoder setBuffer:output offset:0 atIndex:2];
++    [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1)
++        threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(1024,
++            prefix.maxTotalThreadsPerThreadgroup), 1, 1)];
++    [encoder endEncoding]; finish(command);
++    auto *data = static_cast<int32_t *>(output.contents);
++    int32_t sum = 0;
++    for (uint32_t i = 0; i < n; ++i) {
++        sum += std::clamp(counts[i], 0, limit);
++        require(data[i] == sum, "single-group prefix differs from CPU clamp/scan");
++    }
++    require(uint32_t(data[n]) == 0xa5a5a5a5u && uint32_t(data[n + 1]) == 0xa5a5a5a5u,
++            "prefix tail canary changed");
++    std::vector<int32_t> result(data, data + n);
++    [input release]; [output release]; return result;
++}
++
++void scatterCase(id<MTLDevice> device, id<MTLCommandQueue> queue,
++                 id<MTLComputePipelineState> scatter, uint32_t count,
++                 uint32_t limit) {
++    id<MTLBuffer> xy = buffer(device, count * 8), depth = buffer(device, count * 4);
++    id<MTLBuffer> radii = buffer(device, count * 4), aabb = buffer(device, count * 8);
++    id<MTLBuffer> counters = buffer(device, 4), keys = buffer(device, (limit + 2) * 8);
++    id<MTLBuffer> overflow = buffer(device, 4), conics = buffer(device, count * 12);
++    id<MTLBuffer> opacity = buffer(device, count * 4);
++    std::memset(keys.contents, 0xa5, keys.length);
++    for (uint32_t i = 0; i < count; ++i) {
++        auto *pos = static_cast<float *>(xy.contents);
++        pos[i * 2] = pos[i * 2 + 1] = 8;
++        static_cast<float *>(depth.contents)[i] = 2;
++        static_cast<int32_t *>(radii.contents)[i] = 1;
++        static_cast<float *>(aabb.contents)[i * 2] = 1;
++        static_cast<float *>(aabb.contents)[i * 2 + 1] = 1;
++    }
++    const std::array<uint32_t, 4> bounds = {1, 1, 1, 0};
++    const std::array<uint32_t, 2> image = {16, 16};
++    const uint32_t culling = 0;
++    id<MTLCommandBuffer> command = [queue commandBuffer];
++    id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
++    [encoder setComputePipelineState:scatter]; scalar(encoder, count, 0);
++    for (auto binding : {std::make_pair(xy, 1), std::make_pair(depth, 2),
++        std::make_pair(radii, 3), std::make_pair(aabb, 4), std::make_pair(counters, 6),
++        std::make_pair(keys, 7), std::make_pair(overflow, 8), std::make_pair(conics, 9),
++        std::make_pair(opacity, 10)})
++        [encoder setBuffer:binding.first offset:0 atIndex:binding.second];
++    scalar(encoder, bounds, 5); scalar(encoder, image, 11);
++    scalar(encoder, culling, 12);
++    [encoder dispatchThreads:MTLSizeMake(count, 1, 1)
++        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
++    [encoder endEncoding]; finish(command);
++    require(*static_cast<uint32_t *>(counters.contents) == std::min(count, limit),
++            "scatter did not clamp at its selected capacity");
++    require(*static_cast<uint32_t *>(overflow.contents) == uint32_t(count > limit),
++            "scatter overflow flag differs");
++    const auto *data = static_cast<uint64_t *>(keys.contents);
++    require(data[limit] == 0xa5a5a5a5a5a5a5a5ULL && data[limit + 1] == data[limit],
++            "scatter tail canary changed");
++    std::vector<uint32_t> ids;
++    for (uint32_t i = 0; i < std::min(count, limit); ++i) {
++        require(uint32_t(data[i] >> 32) == 0x40000000u && uint32_t(data[i]) < count,
++                "scatter produced invalid depth/ID key");
++        ids.push_back(uint32_t(data[i]));
++    }
++    std::sort(ids.begin(), ids.end());
++    require(std::adjacent_find(ids.begin(), ids.end()) == ids.end(), "scatter repeated an ID");
++    for (id<MTLBuffer> b : {xy, depth, radii, aabb, counters, keys, overflow, conics, opacity})
++        [b release];
++}
++
++InputData inputFixture(int count) {
++    InputData input;
++    input.points.count = count;
++    for (int i = 0; i < count; ++i) {
++        input.points.xyz.insert(input.points.xyz.end(), {float(i % 101) * 0.001f,
++            float(i / 101) * 0.001f, -3.f});
++        input.points.rgb.insert(input.points.rgb.end(), {uint8_t(i % 251), 80, 100});
++    }
++    Camera camera;
++    camera.width = 64; camera.height = 16;
++    camera.fx = camera.fy = 20; camera.cx = camera.cy = 8;
++    for (int i = 0; i < 4; ++i) camera.camToWorld[i * 4 + i] = 1;
++    camera.image.width = 64; camera.image.height = 16;
++    camera.image.data.assign(64 * 16 * 3, 0.4f);
++    input.cameras.push_back(std::move(camera));
++    return input;
++}
++
++SortSnapshot snapshot() {
++    SortSnapshot result;
++    const int32_t *bins = g_tcache.tile_bins.data<int32_t>();
++    result.tile_bins.assign(bins, bins + g_tcache.num_tiles * 2);
++    int32_t count = 0;
++    for (int tile = 0; tile < g_tcache.num_tiles; ++tile) {
++        const int32_t start = bins[tile * 2], end = bins[tile * 2 + 1];
++        require(start >= 0 && end >= start && end <= g_tcache.packed_capacity,
++                "native tile bins exceed packed capacity");
++        count = std::max(count, end);
++    }
++    const int32_t *ids = g_tcache.gaussian_ids.data<int32_t>();
++    result.gaussian_ids.assign(ids, ids + count);
++    for (const auto &field : {
++            std::make_pair(&g_tcache.packed_xy_opac, &result.xy_opacity),
++            std::make_pair(&g_tcache.packed_conic, &result.conic),
++            std::make_pair(&g_tcache.packed_rgb, &result.rgb)}) {
++        const float *values = field.first->data<float>();
++        field.second->assign(values, values + int64_t(count) * 3);
++    }
++    result.staging_bytes = g_tcache.prealloc_bins.nbytes();
++    return result;
++}
++
++struct NativeResult {
++    SortSnapshot sort;
++    MsplatRasterStats stats;
++};
++NativeResult nativeCase(int count, bool forceExact, bool training,
++                        bool mixedTiles = false, bool packedOverflow = false) {
++    cleanup_msplat_metal();
++    msplat_set_raster_memory_budget_bytes(512ULL * 1024 * 1024);
++    msplat_set_force_exact_for_testing(forceExact);
++    msplat_set_geometry_adam_fusion_enabled_for_testing(true);
++    msplat_set_tile_culling_min_area_for_testing(4);
++    InputData input = inputFixture(count);
++    const float black[] = {0, 0, 0};
++    Model model(input, 1, 0, 3000, 0, 1000, 100, 500, 30,
++                0.0002f, 0.01f, 4000, 0.05f, 1, true, black);
++    for (int i = 0; i < count; ++i) {
++        float *mean = model.means.data<float>() + i * 3;
++        mean[0] = mixedTiles && i >= count / 2 ? 4.8f : 0.0f;
++        mean[1] = 0; mean[2] = -3;
++        for (int axis = 0; axis < 3; ++axis)
++            model.scales.data<float>()[i * 3 + axis] = std::log(0.05f);
++        model.opacities.data<float>()[i] = float(i % 9 - 4) * 0.25f;
++    }
++    for (int group = 0; group < Model::N_ADAM_GROUPS; ++group) model.adam_lr[group] = 0;
++    msplat_preflight_raster_memory(count, 16, 64, 0);
++    require(g_tcache.packed_capacity == 4 * 2048,
++            "8k staging changed the packed-buffer floor");
++    require(g_tcache.prealloc_bins.nbytes() == uint64_t(4) * 8192 * 8,
++            "native staging allocation has the wrong capacity");
++    const MTensor staging = g_tcache.prealloc_bins;
++    const uint64_t ledger8k = g_tcache.raster_allocation_bytes();
++    g_tcache.prealloc_bins = mtensor_empty(get_global_context()->device,
++                                          {4 * 2048}, DType::Int64);
++    require(ledger8k == g_tcache.raster_allocation_bytes() + uint64_t(4) * (8192 - 2048) * 8,
++            "raster ledger omitted the staging delta");
++    g_tcache.prealloc_bins = staging;
++    if (!packedOverflow) {
++        resize_exact_raster_capacity(count, ExactRasterCapacityMode::checkpointRestore);
++    }
++    auto enqueue = [&]() {
++        msplat_set_raster_iteration_context(1, 0);
++        if (training) {
++            MTensor target = input.cameras[0].getGPUImage(1);
++            model.fullIteration(input.cameras[0], 1, target, 0.2f);
++        } else {
++            (void)model.render(input.cameras[0], 1);
++        }
++        msplat_commit();
++        msplat_gpu_sync_for_raster_replay();
++    };
++    enqueue();
++    if (packedOverflow) {
++        const auto refused = msplat_get_raster_stats();
++        require(!forceExact && mixedTiles && count > 8192 &&
++                refused.capacity_exceeded && refused.latest_intersection_count == uint64_t(count),
++                "packed overflow did not refuse the true total");
++        const auto *counters = g_tcache.tile_scatter_counters.data<int32_t>();
++        require(*std::max_element(counters, counters + 4) <= 8192,
++                "packed-only overflow also exceeded a tile staging capacity");
++        msplat_grow_exact_raster_capacity(count);
++        msplat_clear_raster_capacity_failure();
++        model.adam_step_count = 0;
++        enqueue();
++    }
++    const auto stats = msplat_get_raster_stats();
++    require(!stats.capacity_exceeded && !stats.memory_budget_exceeded &&
++            !stats.resource_limit_exceeded && !stats.allocation_unavailable &&
++            stats.dropped_intersection_count == 0, "native pass has a fatal/drop error");
++    NativeResult result {snapshot(), stats};
++    require(result.sort.gaussian_ids.size() == size_t(count), "native sort lost intersections");
++    const std::vector<int32_t> expectedBins = mixedTiles
++        ? std::vector<int32_t>{0, count / 2, 0, 0, count / 2, count, 0, 0}
++        : std::vector<int32_t>{0, count, 0, 0, 0, 0, 0, 0};
++    require(result.sort.tile_bins == expectedBins, "occupied/empty tile bins differ");
++    for (int i = 0; i < count; ++i)
++        require(result.sort.gaussian_ids[i] == i, "equal-depth native ordering changed");
++    return result;
++}
++
++void verifyIndexAndLegacyMetrics(id<MTLDevice> device) {
++    cleanup_msplat_metal();
++    require(msplat_max_tile_elements() == 8192 && fast_intersection_capacity(4) == 8192,
++            "staging query and packed floor were coupled");
++    for (const auto dimensions : {
++            std::make_pair(int64_t(1), int(INT32_MAX / 8192 + 1)),
++            std::make_pair(int64_t(INT32_MAX) + 1, 1)}) {
++        bool rejected = false;
++        try { g_tcache.ensure_forward(1, dimensions.first, 1, 1, dimensions.second, device); }
++        catch (const std::invalid_argument &) { rejected = true; }
++        require(rejected && g_tcache.fwd_num_points == 0,
++                "unsigned-only fast indices reached allocation");
++    }
++    msplat_set_raster_memory_budget_bytes(512ULL * 1024 * 1024);
++    msplat_restore_raster_metrics(1, 0.1, 1, 4096, 2560);
++    require(msplat_get_raster_stats().peak_exact_intersection_capacity == 2560,
++            "8k staging rejected 2k-era durable metrics");
++    cleanup_msplat_metal();
++}
++} // namespace
++
++int main(int argc, char **argv) {
++    @autoreleasepool {
++        try {
++            require(argc == 2 || argc == 3,
++                    "usage: msplat_production_tile8k_tests CURRENT_METALLIB [BASELINE_METALLIB]");
++            id<MTLDevice> device = MTLCreateSystemDefaultDevice();
++            require(device != nil, "Metal device unavailable");
++            id<MTLCommandQueue> queue = [device newCommandQueue];
++            id<MTLLibrary> current = library(device, argv[1]);
++            id<MTLLibrary> legacy = argc == 3 ? library(device, argv[2]) : nil;
++            auto sort8k = pipeline(device, current, @"bitonic_sort_per_tile_kernel");
++            auto prefix8k = pipeline(device, current, @"prefix_sum_kernel");
++            auto scatter8k = pipeline(device, current, @"scatter_to_prealloc_bins_kernel");
++            id<MTLComputePipelineState> legacySort = legacy
++                ? pipeline(device, legacy, @"bitonic_sort_per_tile_kernel") : nil;
++            const char *shaderValidation = std::getenv("MTL_SHADER_VALIDATION");
++            const bool shaderValidationEnabled = shaderValidation && std::strcmp(shaderValidation, "1") == 0;
++            // Metal shader validation doubles this kernel's 16 KiB static allocation.
++            const NSUInteger staticThreadgroupBudget = shaderValidationEnabled ? 32 * 1024 : 16 * 1024;
++            std::cout << "sort_static_threadgroup_bytes="
++                      << sort8k.staticThreadgroupMemoryLength
++                      << " sort_static_threadgroup_budget_bytes=" << staticThreadgroupBudget
++                      << " shader_validation_enabled=" << shaderValidationEnabled << '\n';
++            require(sort8k.staticThreadgroupMemoryLength <= staticThreadgroupBudget &&
++                    sort8k.staticThreadgroupMemoryLength <= device.maxThreadgroupMemoryLength &&
++                    sort8k.maxTotalThreadsPerThreadgroup >= 256,
++                    "8k sort exceeds the validation-adjusted/device threadgroup limits");
++            if (legacySort)
++                require(sort8k.staticThreadgroupMemoryLength == legacySort.staticThreadgroupMemoryLength,
++                        "8k sort changed the old threadgroup memory footprint");
++            for (uint32_t count : {0, 1, 2047, 2048, 2049, 4096, 4097, 6000, 8191, 8192}) {
++                for (bool ties : {false, true}) {
++                    const auto candidate = sortCase(device, queue, sort8k, count, 8192, ties);
++                    if (legacySort && count <= 2048)
++                        same(candidate, sortCase(device, queue, legacySort, count, 2048, ties));
++                }
++            }
++            (void)sortCase(device, queue, sort8k, 6000, 8192, true, true);
++            std::vector<int32_t> counts(4056);
++            for (size_t i = 0; i < counts.size(); ++i)
++                counts[i] = int32_t((i * 19) % 9001) - 1;
++            (void)prefixCase(device, queue, prefix8k, counts, 8192);
++            for (uint32_t count : {1, 2048, 2049, 8192, 8193})
++                scatterCase(device, queue, scatter8k, count, 8192);
++            msplat_set_metallib_path(argv[1]);
++            verifyIndexAndLegacyMetrics(device);
++            for (bool training : {false, true}) {
++                for (int count : {2047, 2048, 2049, 4097, 6000, 8192, 8193}) {
++                    const auto fast = nativeCase(count, false, training);
++                    const auto exact = nativeCase(count, true, training);
++                    same(fast.sort, exact.sort);
++                    require(fast.stats.fallback_count == uint64_t(count > 8192) &&
++                            exact.stats.fallback_count == 1, "native raster selected the wrong route");
++                }
++                const auto mixed = nativeCase(6000, false, training, true);
++                const auto exact = nativeCase(6000, true, training, true);
++                same(mixed.sort, exact.sort);
++                require(mixed.stats.fallback_count == 0 && exact.stats.fallback_count == 1,
++                        "mixed occupied/empty tiles selected the wrong route");
++                const auto packed = nativeCase(10000, false, training, true, true);
++                const auto packedExact = nativeCase(10000, true, training, true);
++                same(packed.sort, packedExact.sort);
++                require(packed.stats.fallback_count == 1 &&
++                        packed.stats.exact_buffer_growth_count == 1,
++                        "packed-only overflow did not execute exact after growth");
++                cleanup_msplat_metal();
++                msplat_set_raster_memory_budget_bytes(512ULL * 1024 * 1024);
++                msplat_restore_raster_metrics(packed.stats.fallback_count,
++                    packed.stats.exact_fallback_elapsed_seconds,
++                    packed.stats.exact_buffer_growth_count,
++                    packed.stats.exact_buffer_bytes_added,
++                    packed.stats.peak_exact_intersection_capacity);
++                msplat_preflight_raster_memory(10000, 16, 64, 0);
++                msplat_restore_exact_raster_capacity(
++                    packed.stats.peak_exact_intersection_capacity);
++                const auto restored = msplat_get_raster_stats();
++                require(restored.fallback_count == packed.stats.fallback_count &&
++                        restored.exact_buffer_growth_count == packed.stats.exact_buffer_growth_count &&
++                        restored.exact_buffer_bytes_added == packed.stats.exact_buffer_bytes_added &&
++                        restored.peak_exact_intersection_capacity == packed.stats.peak_exact_intersection_capacity,
++                        "packed-only restore changed durable history");
++            }
++            cleanup_msplat_metal();
++            for (id<MTLComputePipelineState> p : {sort8k, prefix8k, scatter8k, legacySort}) [p release];
++            [current release]; [legacy release]; [queue release]; [device release];
++            std::cout << "msplat_production_tile8k_tests: PASS\n";
++            return 0;
++        } catch (const std::exception &error) {
++            std::cerr << "msplat_production_tile8k_tests: FAIL: " << error.what() << '\n';
++            return 1;
++        }
++    }
++}

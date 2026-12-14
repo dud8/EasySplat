@@ -1,0 +1,50 @@
+diff --git a/core/src/model.cpp b/core/src/model.cpp
+--- a/core/src/model.cpp
++++ b/core/src/model.cpp
+@@ -8,6 +8,8 @@
+ #include <limits>
+ #include <random>
+ #include <stdexcept>
++#include <type_traits>
++#include <utility>
+ #include "model.hpp"
+ #include "kdtree_tensor.hpp"
+ #include "msplat.hpp"
+@@ -249,6 +251,7 @@
+ }
+ 
+ void Model::ensureCapacity(int needed){
++    static_assert(std::is_nothrow_move_assignable_v<MTensor>);
+     if (needed <= buf_capacity) return;
+     // Doubling amortises reallocation, but it must not overshoot the admitted budget:
+     // a pass needing one slot more than capacity would otherwise take twice what the
+@@ -258,19 +261,23 @@
+     if (maxCapacity > 0 && headroom > maxCapacity) headroom = maxCapacity;
+     int new_cap = std::max(needed, headroom);
+ 
+-    auto grow = [&](MTensor &buf) {
++    auto grow = [&](MTensor &buf, MTensor &view) {
+         auto shape = buf.shape();
+         shape[0] = new_cap;
+         MTensor new_buf = gpu_zeros(shape, DType::Float32);
+         size_t copy_bytes = num_active * buf.stride0() * sizeof(float);
+         memcpy(new_buf.data_ptr(), buf.data_ptr(), copy_bytes);
+-        buf = new_buf;
++        MTensor new_view = new_buf.view(num_active);
++        // Rebind the live view now so it cannot pin retired backing storage.
++        buf = std::move(new_buf);
++        view = std::move(new_view);
+     };
+-    grow(means_buf); grow(scales_buf); grow(quats_buf);
+-    grow(featuresDc_buf); grow(featuresRest_buf); grow(opacities_buf);
++    grow(means_buf, means); grow(scales_buf, scales); grow(quats_buf, quats);
++    grow(featuresDc_buf, featuresDc); grow(featuresRest_buf, featuresRest);
++    grow(opacities_buf, opacities);
+     for (int g = 0; g < N_ADAM_GROUPS; g++) {
+-        grow(adam_exp_avg_buf[g]);
+-        grow(adam_exp_avg_sq_buf[g]);
++        grow(adam_exp_avg_buf[g], adam_exp_avg[g]);
++        grow(adam_exp_avg_sq_buf[g], adam_exp_avg_sq[g]);
+     }
+     densify_split_flag = gpu_zeros({new_cap}, DType::Int32);
+     densify_dup_flag = gpu_zeros({new_cap}, DType::Int32);
